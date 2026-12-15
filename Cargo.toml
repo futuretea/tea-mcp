@@ -70,3 +70,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 name = "stdio_mock_server"
 path = "tests/stdio_mock_server.rs"
 harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

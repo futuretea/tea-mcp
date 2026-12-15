@@ -12,11 +12,40 @@ Cross-platform Rust CLI client for the Model Context Protocol (MCP), built on th
 
 ## Installation
 
+### Prebuilt Binaries (GitHub Releases)
+
+Download the archive for your platform from [GitHub Releases](https://github.com/futuretea/tea-mcp/releases):
+
+- macOS Apple Silicon: `tea-mcp-<tag>-aarch64-apple-darwin.tar.gz`
+- macOS Intel: `tea-mcp-<tag>-x86_64-apple-darwin.tar.gz`
+- Linux x86_64: `tea-mcp-<tag>-x86_64-unknown-linux-gnu.tar.gz`
+- Linux ARM64: `tea-mcp-<tag>-aarch64-unknown-linux-gnu.tar.gz`
+- Windows x86_64: `tea-mcp-<tag>-x86_64-pc-windows-msvc.zip`
+
+Verify the download against `SHA256SUMS.txt` before extracting:
+
 ```bash
-# Install from GitHub (requires Rust 1.89+)
+# macOS
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+
+# Linux
+sha256sum --ignore-missing -c SHA256SUMS.txt
+```
+
+```powershell
+# Windows (PowerShell) — compare against the matching line in SHA256SUMS.txt
+Get-FileHash tea-mcp-<tag>-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+```
+
+Extract the archive and place `tea-mcp` (or `tea-mcp.exe` on Windows) onto your `PATH`.
+
+### From Source (Rust 1.89+)
+
+```bash
+# Install from GitHub
 cargo install --git https://github.com/futuretea/tea-mcp
 
-# Or build from source
+# Or build locally
 cargo build --release
 ```
 

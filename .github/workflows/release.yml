@@ -1,0 +1,251 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate Tag & Version
+    runs-on: ubuntu-24.04
+    outputs:
+      crate_version: ${{ steps.meta.outputs.crate_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify Cargo.toml version and tag alignment
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          crate_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ ! "$crate_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Cargo.toml version '$crate_version' is not valid semver." >&2
+            exit 1
+          fi
+
+          is_prerelease="false"
+          if [[ "$crate_version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Error: tag '$REF_NAME' must match v<semver> (e.g. v0.1.0 or v0.1.0-rc.1)." >&2
+              exit 1
+            fi
+            expected_tag="v${crate_version}"
+            if [[ "$REF_NAME" != "$expected_tag" ]]; then
+              echo "Error: tag '$REF_NAME' does not match Cargo.toml version '$expected_tag'." >&2
+              exit 1
+            fi
+            release_tag="$REF_NAME"
+          else
+            release_tag="v${crate_version}-dry-run"
+            is_prerelease="false"
+          fi
+
+          echo "crate_version=$crate_version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
+          echo "Validated release_tag=$release_tag crate_version=$crate_version is_prerelease=$is_prerelease"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build, smoke-test, and package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          CRATE_VERSION: ${{ needs.validate.outputs.crate_version }}
+        run: |
+          set -euo pipefail
+
+          cargo build --release --locked --target "$TARGET"
+          bin="target/${TARGET}/release/tea-mcp"
+
+          version_out="$("$bin" --version)"
+          echo "Smoke test --version: $version_out"
+          if [[ "$version_out" != *"tea-mcp ${CRATE_VERSION}"* ]]; then
+            echo "Error: unexpected --version output: $version_out" >&2
+            exit 1
+          fi
+
+          skill_out="$("$bin" help --skill)"
+          if [[ -z "$skill_out" ]]; then
+            echo "Error: 'tea-mcp help --skill' returned empty output" >&2
+            exit 1
+          fi
+
+          stage_dir="tea-mcp-${RELEASE_TAG}-${TARGET}"
+          mkdir -p "dist/${stage_dir}" out
+          cp "$bin" LICENSE README.md "dist/${stage_dir}/"
+          chmod 0755 "dist/${stage_dir}/tea-mcp"
+          tar -czf "out/${stage_dir}.tar.gz" -C dist "$stage_dir"
+          ls -lh "out/${stage_dir}.tar.gz"
+
+      - name: Build, smoke-test, and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          CRATE_VERSION: ${{ needs.validate.outputs.crate_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          cargo build --release --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $bin = "target\$($env:TARGET)\release\tea-mcp.exe"
+
+          $versionOut = (& $bin --version) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Smoke test --version: $versionOut"
+          if ($versionOut -notlike "*tea-mcp $($env:CRATE_VERSION)*") {
+            Write-Error "Unexpected --version output: $versionOut"
+            exit 1
+          }
+
+          $skillOut = (& $bin help --skill) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ([string]::IsNullOrWhiteSpace($skillOut)) {
+            Write-Error "'tea-mcp help --skill' returned empty output"
+            exit 1
+          }
+
+          $stageDir = "tea-mcp-$($env:RELEASE_TAG)-$($env:TARGET)"
+          $stagePath = Join-Path "dist" $stageDir
+          New-Item -ItemType Directory -Force -Path $stagePath, "out" | Out-Null
+          Copy-Item $bin, "LICENSE", "README.md" -Destination $stagePath
+
+          $archivePath = Join-Path "out" "${stageDir}.zip"
+          Compress-Archive -Path $stagePath -DestinationPath $archivePath -Force
+          Get-Item $archivePath | Format-List Name, Length
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-${{ matrix.target }}
+          path: out/*
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  checksums:
+    name: Generate SHA256SUMS
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: build-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archive count and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd dist
+          mapfile -t archives < <(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -printf '%f\n' | LC_ALL=C sort)
+          if [[ "${#archives[@]}" -ne 5 ]]; then
+            echo "Error: expected 5 release archives, found ${#archives[@]}: ${archives[*]}" >&2
+            exit 1
+          fi
+
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle
+          path: dist/*
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate, checksums]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Verify checksums and create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+          args=(
+            "$RELEASE_TAG"
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            --repo "$GH_REPO"
+            --verify-tag
+            --title "$RELEASE_TAG"
+            --generate-notes
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+
+          gh release create "${args[@]}"
