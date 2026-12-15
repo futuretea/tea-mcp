@@ -1,18 +1,23 @@
 pub mod auth;
 pub mod clean;
-pub mod mcp_ops;
 pub mod misc;
+pub mod prompt;
+pub mod resource;
 pub mod session;
 mod session_connect;
 pub mod session_logs;
+pub mod tool;
 
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use rmcp::model::{ArgumentInfo, CompleteRequestParams, Reference};
 use serde_json::Value;
 
+use crate::bridge::client::send_session_request;
 use crate::bridge::daemon::run_bridge_from_stdin;
+use crate::bridge::protocol::IpcMethod;
 use crate::cli::args::{
     CredentialStoreChoice, PromptGate, SessionSelector, resolve_credential_store_choice,
     resolve_session_name, validate_global_flags,
@@ -121,6 +126,72 @@ pub fn read_secret_from_stdin(flag_name: &str) -> Result<RedactedSecret, AppErro
     Ok(RedactedSecret::new(trimmed.to_string()))
 }
 
+fn read_stdin_for_args(input: Option<&str>, args: &[String]) -> Result<Option<String>, AppError> {
+    let dash_args = args.iter().filter(|a| a.ends_with(":=-")).count();
+    if dash_args > 1 {
+        return Err(AppError::usage(
+            "Only one `key:=-` argument may read from stdin.",
+            Some("Use `--input -` with a JSON object to supply multiple fields from stdin.".into()),
+        ));
+    }
+    if input != Some("-") && dash_args == 0 {
+        return Ok(None);
+    }
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| AppError::usage(format!("Failed to read stdin input: {e}"), None))?;
+    Ok(Some(buf))
+}
+
+async fn run_complete_request(
+    ctx: &CommandContext,
+    session: &str,
+    reference: Reference,
+    args: &[String],
+) -> Result<(), AppError> {
+    let (arg_name, arg_val) = parse_completion_arg(args)?;
+    let params = CompleteRequestParams::new(reference, ArgumentInfo::new(arg_name, arg_val));
+    let res = send_session_request(
+        &ctx.paths,
+        session,
+        true,
+        IpcMethod::Complete { params },
+        ctx.timeout,
+        Some(&ctx.store_choice),
+    )
+    .await?;
+    ctx.emit_notices(&res.stderr_notices);
+    if ctx.output.json {
+        ctx.emit_json(res.data, &["completion", "_meta"])?;
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res.data).unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn parse_completion_arg(args: &[String]) -> Result<(String, String), AppError> {
+    let first = args.first().ok_or_else(|| {
+        AppError::usage(
+            "Completion requires `<arg-name>:=<prefix>` argument.",
+            Some("Example: `tea-mcp prompt complete greet name:=al`.".into()),
+        )
+    })?;
+    let (k, v) = first
+        .split_once(":=")
+        .or_else(|| first.split_once('='))
+        .ok_or_else(|| {
+            AppError::usage(
+                format!("Invalid completion argument `{first}`."),
+                Some("Use `<name>:=<value>` syntax.".into()),
+            )
+        })?;
+    Ok((k.trim().to_string(), v.to_string()))
+}
+
 pub async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
     if let Some(Command::Bridge { session, state_dir }) = cli.command {
         run_bridge_from_stdin(&session, state_dir).await?;
@@ -146,13 +217,13 @@ pub async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
             auth::run(&ctx, action).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Some(Command::Tool { action }) => mcp_ops::run_tool(&ctx, action).await,
+        Some(Command::Tool { action }) => tool::run(&ctx, action).await,
         Some(Command::Resource { action }) => {
-            mcp_ops::run_resource(&ctx, action).await?;
+            resource::run(&ctx, action).await?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Prompt { action }) => {
-            mcp_ops::run_prompt(&ctx, action).await?;
+            prompt::run(&ctx, action).await?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Grep(args)) => misc::run_grep(&ctx, args).await,

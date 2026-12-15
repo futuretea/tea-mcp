@@ -48,7 +48,7 @@ All code in `src/` must route through these single-entry primitives rather than 
 
 ## Key System Invariants
 
-- **Non-idempotent calls never replay**: `tool call` always sends `idempotent = false` (`src/commands/mcp_ops.rs`) and HTTP transport disables `reinit_on_expired_session` (`src/mcp/connect.rs`); disconnect or timeout returns exit `3` with `retryable: false`.
+- **Non-idempotent calls never replay**: `tool call` always sends `idempotent = false` (`src/commands/tool.rs`) and HTTP transport disables `reinit_on_expired_session` (`src/mcp/connect.rs`); disconnect or timeout returns exit `3` with `retryable: false`.
 - **Pure stdout / structured stderr**: In `--json` mode, stdout emits only projected JSON data (never warnings, prompts, or banners) and stays empty on `AppError` failures; errors render exclusively to stderr (`src/output.rs`, `src/error.rs`). Only two non-zero exits intentionally emit structured JSON to stdout: `tool call --json` with remote `isError: true` (exit `2`) and zero-match `grep --json` (`[]`, exit `5`).
 - **Stdin-only bridge secret handoff**: Detached `__bridge` receives headers, stdio env, credential store choice, and proxy token strictly over its `stdin` `BridgeBootstrapFrame` (`src/bridge/client.rs`, `src/bridge/daemon.rs`), never via `argv` or env vars.
 - **OAuth concurrent refresh CAS safety**: Per-profile file locks serialize token refresh and `on_refresh_token_rejected` deletes stored tokens only if the stored refresh token still matches the rejected one (`src/auth/store.rs`).
