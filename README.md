@@ -49,6 +49,16 @@ cargo install --git https://github.com/futuretea/tea-mcp
 cargo build --release
 ```
 
+### AI Agent Skill
+
+Install the bundled skill ([skills/tea-mcp/SKILL.md](skills/tea-mcp/SKILL.md)) so coding agents automatically follow `tea-mcp`'s progressive discovery, typed argument, and non-replay rules:
+
+```bash
+npx skills add futuretea/tea-mcp
+```
+
+You can also print the built-in quick reference at any time with `tea-mcp help --skill`.
+
 ## Quick Start
 
 ```bash
