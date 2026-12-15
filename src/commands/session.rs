@@ -65,11 +65,18 @@ async fn run_connect(ctx: &CommandContext, args: SessionConnectArgs) -> Result<(
     }
     let cli_headers = parse_cli_headers(&args.headers)?;
     let proxy_token = if args.proxy_bearer_token_stdin {
-        Some(read_secret_from_stdin("--proxy-bearer-token-stdin")?)
+        let tok = read_secret_from_stdin("--proxy-bearer-token-stdin")?;
+        if tok.expose().trim().is_empty() {
+            return Err(AppError::auth(
+                "Proxy bearer token from `--proxy-bearer-token-stdin` cannot be blank or whitespace-only.",
+                Some("Provide a non-empty bearer token on stdin.".into()),
+            ));
+        }
+        Some(tok)
     } else {
         std::env::var("TEA_MCP_PROXY_BEARER_TOKEN")
             .ok()
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.trim().is_empty())
             .map(RedactedSecret::new)
     };
 

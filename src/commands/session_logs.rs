@@ -54,6 +54,21 @@ fn entry_matches_cutoff(entry: &BridgeLogEntry, cutoff: Option<DateTime<Utc>>) -
         .unwrap_or(false)
 }
 
+fn collect_new_log_lines<'a>(content: &'a str, seen_lines: &mut usize) -> Vec<&'a str> {
+    let lines: Vec<&str> = content.lines().collect();
+    // Handle 4 MiB log rotation cleanly
+    if lines.len() < *seen_lines {
+        *seen_lines = 0;
+    }
+    if lines.len() > *seen_lines {
+        let delta = lines[*seen_lines..].to_vec();
+        *seen_lines = lines.len();
+        delta
+    } else {
+        Vec::new()
+    }
+}
+
 pub async fn run_logs(ctx: &CommandContext, args: SessionLogsArgs) -> Result<(), AppError> {
     let cutoff = match args.since.as_deref() {
         Some(raw) => Some(parse_since_cutoff(raw)?),
@@ -85,26 +100,18 @@ pub async fn run_logs(ctx: &CommandContext, args: SessionLogsArgs) -> Result<(),
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let next = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let lines: Vec<&str> = next.lines().collect();
-            // Handle 4 MiB log rotation cleanly
-            if lines.len() < seen_lines {
-                seen_lines = 0;
-            }
-            if lines.len() > seen_lines {
-                for line in &lines[seen_lines..] {
-                    if let Ok(e) = serde_json::from_str::<BridgeLogEntry>(line)
-                        && entry_matches_cutoff(&e, cutoff)
-                    {
-                        if ctx.output.json {
-                            if let Ok(val) = serde_json::to_value(&e) {
-                                let _ = ctx.emit_json(val, &["timestamp", "level", "message"]);
-                            }
-                        } else {
-                            println!("{} [{}] {}", e.timestamp, e.level, e.message);
+            for line in collect_new_log_lines(&next, &mut seen_lines) {
+                if let Ok(e) = serde_json::from_str::<BridgeLogEntry>(line)
+                    && entry_matches_cutoff(&e, cutoff)
+                {
+                    if ctx.output.json {
+                        if let Ok(val) = serde_json::to_value(&e) {
+                            let _ = ctx.emit_json(val, &["timestamp", "level", "message"]);
                         }
+                    } else {
+                        println!("{} [{}] {}", e.timestamp, e.level, e.message);
                     }
                 }
-                seen_lines = lines.len();
             }
         }
     }
@@ -125,5 +132,26 @@ mod tests {
         assert!(parse_since_cutoff("1d").is_ok());
         let err = parse_since_cutoff("not-a-time").unwrap_err();
         assert_eq!(err.exit.as_u8(), 1);
+    }
+
+    #[test]
+    fn collect_new_log_lines_resets_cursor_after_log_rotation() {
+        let mut seen = 0;
+        let first = collect_new_log_lines("l1\nl2\nl3\n", &mut seen);
+        assert_eq!(first, vec!["l1", "l2", "l3"]);
+        assert_eq!(seen, 3);
+
+        // No new lines
+        assert!(collect_new_log_lines("l1\nl2\nl3\n", &mut seen).is_empty());
+
+        // Appended line
+        let second = collect_new_log_lines("l1\nl2\nl3\nl4\n", &mut seen);
+        assert_eq!(second, vec!["l4"]);
+        assert_eq!(seen, 4);
+
+        // Rotated / truncated file (fewer lines than seen) -> must emit post-rotation lines
+        let rotated = collect_new_log_lines("r1\nr2\n", &mut seen);
+        assert_eq!(rotated, vec!["r1", "r2"]);
+        assert_eq!(seen, 2);
     }
 }

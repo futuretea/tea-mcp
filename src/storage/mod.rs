@@ -79,7 +79,15 @@ pub fn atomic_write_bytes(target: &Path, data: &[u8], restricted: bool) -> Resul
         }
         #[cfg(windows)]
         {
-            restrict_windows_file_acl(tmp.path())?;
+            crate::paths::restrict_windows_acl(tmp.path(), false).map_err(|e| {
+                AppError::server(
+                    format!(
+                        "Failed to restrict Windows ACL on `{}`: {e}",
+                        tmp.path().display()
+                    ),
+                    None,
+                )
+            })?;
         }
     }
 
@@ -101,69 +109,16 @@ pub fn atomic_write_bytes(target: &Path, data: &[u8], restricted: bool) -> Resul
 
     #[cfg(windows)]
     if restricted {
-        restrict_windows_file_acl(target)?;
-    }
-
-    Ok(())
-}
-
-#[cfg(windows)]
-fn restrict_windows_file_acl(path: &Path) -> Result<(), AppError> {
-    use std::process::Command;
-
-    let whoami = Command::new("whoami")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()
-        .map_err(|e| {
-            AppError::server(
-                format!("Failed to resolve current Windows user SID for ACL restriction: {e}"),
-                None,
-            )
-        })?;
-    if !whoami.status.success() {
-        return Err(AppError::server(
-            "Failed to query current Windows user SID via `whoami /user`.",
-            None,
-        ));
-    }
-    let line = String::from_utf8_lossy(&whoami.stdout);
-    let sid = line
-        .trim()
-        .rsplit(',')
-        .next()
-        .map(|s| s.trim().trim_matches('"'))
-        .filter(|s| s.starts_with("S-1-"))
-        .ok_or_else(|| {
-            AppError::server(
-                "Could not parse current Windows user SID for ACL restriction.",
-                None,
-            )
-        })?;
-
-    let grant = format!("*{sid}:(F)");
-    let status = Command::new("icacls")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &grant])
-        .output()
-        .map_err(|e| {
+        crate::paths::restrict_windows_acl(target, false).map_err(|e| {
             AppError::server(
                 format!(
-                    "Failed to run `icacls` to restrict ACL on `{}`: {e}",
-                    path.display()
+                    "Failed to restrict Windows ACL on `{}`: {e}",
+                    target.display()
                 ),
                 None,
             )
         })?;
-    if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr);
-        return Err(AppError::server(
-            format!(
-                "Failed to restrict Windows ACL on `{}`: {}",
-                path.display(),
-                stderr.trim()
-            ),
-            None,
-        ));
     }
+
     Ok(())
 }

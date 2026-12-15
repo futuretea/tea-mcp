@@ -3099,6 +3099,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "widestring",
 ]
 
 [[package]]

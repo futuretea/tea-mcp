@@ -217,6 +217,27 @@ pub async fn run_bridge_with_upstream_and_secrets(
         use interprocess::os::unix::local_socket::ListenerOptionsExt;
         opts.mode(0o600)
     };
+    #[cfg(windows)]
+    let opts = {
+        use interprocess::os::windows::local_socket::ListenerOptionsExt;
+        use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+        let sid = crate::paths::windows_current_user_sid().map_err(|e| {
+            AppError::server(
+                format!("Failed to resolve current Windows user SID for Named Pipe ACL: {e}"),
+                None,
+            )
+        })?;
+        let sddl = crate::paths::build_windows_owner_only_sddl(&sid);
+        let wide = widestring::U16CString::from_str(&sddl)
+            .map_err(|e| AppError::server(format!("Invalid Windows SDDL string: {e}"), None))?;
+        let sd = SecurityDescriptor::deserialize(&wide).map_err(|e| {
+            AppError::server(
+                format!("Failed to build Windows Named Pipe security descriptor: {e}"),
+                None,
+            )
+        })?;
+        opts.security_descriptor(sd)
+    };
     let listener = opts.create_tokio().map_err(|e| {
         AppError::server(
             format!("Failed to bind IPC listener `{ipc_endpoint}`: {e}"),
