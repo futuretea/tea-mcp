@@ -77,7 +77,14 @@ pub async fn spawn_bridge_detached_with_bin(
         .spawn()
         .map_err(|e| AppError::server(format!("Failed to spawn bridge process: {e}"), None))?;
     let pid = child.id().unwrap_or(0);
+    write_bootstrap_frame(&mut child, frame).await?;
+    wait_for_bridge_ready(&mut child, paths, frame, pid, wait_timeout).await
+}
 
+async fn write_bootstrap_frame(
+    child: &mut tokio::process::Child,
+    frame: &BridgeBootstrapFrame,
+) -> Result<(), AppError> {
     // Send bootstrap frame strictly via stdin pipe (never argv) and close stdin immediately.
     let mut payload = serde_json::to_string(frame)
         .map_err(|e| AppError::server(format!("Failed to encode bridge frame: {e}"), None))?;
@@ -92,42 +99,59 @@ pub async fn spawn_bridge_detached_with_bin(
         stdin.flush().await.ok();
         drop(stdin);
     }
+    Ok(())
+}
 
+async fn bridge_premature_exit_error(
+    child: &mut tokio::process::Child,
+    status: std::process::ExitStatus,
+    frame: &BridgeBootstrapFrame,
+    secrets: &[String],
+) -> AppError {
+    let mut err_buf = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut err_buf).await;
+    }
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let safe = redact_text(err_buf.trim(), &secret_refs);
+    let exit = match status.code().unwrap_or(2) {
+        1 => ExitStatus::Usage,
+        3 => ExitStatus::Network,
+        4 => ExitStatus::Auth,
+        5 => ExitStatus::NotFound,
+        _ => ExitStatus::Server,
+    };
+    AppError {
+        exit,
+        category: "bridge_startup".into(),
+        message: if safe.is_empty() {
+            format!("Bridge exited prematurely with status {status}.")
+        } else {
+            safe
+        },
+        retryable: false,
+        hint: Some(format!(
+            "Inspect logs with `tea-mcp session logs {}`.",
+            frame.session_name
+        )),
+    }
+}
+
+async fn wait_for_bridge_ready(
+    child: &mut tokio::process::Child,
+    paths: &AppPaths,
+    frame: &BridgeBootstrapFrame,
+    pid: u32,
+    wait_timeout: Duration,
+) -> Result<(SessionRecord, u32), AppError> {
     let store = SessionStore::new(paths.clone());
     let deadline = Instant::now() + wait_timeout;
     let secrets = frame.collect_secrets();
 
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            let mut err_buf = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err_buf).await;
-            }
-            let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-            let safe = redact_text(err_buf.trim(), &secret_refs);
-            let exit = match status.code().unwrap_or(2) {
-                1 => ExitStatus::Usage,
-                3 => ExitStatus::Network,
-                4 => ExitStatus::Auth,
-                5 => ExitStatus::NotFound,
-                _ => ExitStatus::Server,
-            };
-            return Err(AppError {
-                exit,
-                category: "bridge_startup".into(),
-                message: if safe.is_empty() {
-                    format!("Bridge exited prematurely with status {status}.")
-                } else {
-                    safe
-                },
-                retryable: false,
-                hint: Some(format!(
-                    "Inspect logs with `tea-mcp session logs {}`.",
-                    frame.session_name
-                )),
-            });
+            return Err(bridge_premature_exit_error(child, status, frame, &secrets).await);
         }
-
         if let Ok(reg) = store.load_sessions()
             && let Some(rec) = reg.sessions.get(&frame.session_name)
             && rec.instance_id == frame.instance_id
@@ -334,12 +358,7 @@ impl IpcCallFailure {
     }
 }
 
-async fn send_raw_ipc(
-    endpoint: &str,
-    idempotent: bool,
-    method: IpcMethod,
-    timeout: Duration,
-) -> Result<Value, IpcCallFailure> {
+async fn connect_ipc_stream(endpoint: &str, timeout: Duration) -> Result<Stream, IpcCallFailure> {
     let name = to_socket_name(endpoint).map_err(|e| {
         IpcCallFailure::PreSendConnect(AppError::network(
             "ipc_name",
@@ -348,7 +367,7 @@ async fn send_raw_ipc(
             None,
         ))
     })?;
-    let stream = tokio::time::timeout(timeout, Stream::connect(name))
+    tokio::time::timeout(timeout, Stream::connect(name))
         .await
         .map_err(|_| {
             IpcCallFailure::PreSendConnect(AppError::network(
@@ -365,8 +384,34 @@ async fn send_raw_ipc(
                 false,
                 None,
             ))
-        })?;
+        })
+}
 
+fn decode_ipc_response(resp_line: &str) -> Result<Value, IpcCallFailure> {
+    let resp: IpcResponse = serde_json::from_str(resp_line.trim()).map_err(|e| {
+        IpcCallFailure::PostSend(AppError::server(
+            format!("Malformed IPC response from Bridge: {e}"),
+            None,
+        ))
+    })?;
+    if resp.ok {
+        Ok(resp.data.unwrap_or(Value::Null))
+    } else {
+        let err = resp
+            .error
+            .map(super::protocol::IpcError::into_app_error)
+            .unwrap_or_else(|| AppError::server("Unknown Bridge error", None));
+        Err(IpcCallFailure::PostSend(err))
+    }
+}
+
+async fn send_raw_ipc(
+    endpoint: &str,
+    idempotent: bool,
+    method: IpcMethod,
+    timeout: Duration,
+) -> Result<Value, IpcCallFailure> {
+    let stream = connect_ipc_stream(endpoint, timeout).await?;
     let req = IpcRequest {
         id: uuid::Uuid::new_v4().to_string(),
         idempotent,
@@ -422,20 +467,5 @@ async fn send_raw_ipc(
             None,
         )));
     }
-
-    let resp: IpcResponse = serde_json::from_str(resp_line.trim()).map_err(|e| {
-        IpcCallFailure::PostSend(AppError::server(
-            format!("Malformed IPC response from Bridge: {e}"),
-            None,
-        ))
-    })?;
-    if resp.ok {
-        Ok(resp.data.unwrap_or(Value::Null))
-    } else {
-        let err = resp
-            .error
-            .map(super::protocol::IpcError::into_app_error)
-            .unwrap_or_else(|| AppError::server("Unknown Bridge error", None));
-        Err(IpcCallFailure::PostSend(err))
-    }
+    decode_ipc_response(&resp_line)
 }

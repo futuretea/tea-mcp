@@ -168,14 +168,99 @@ fn expand_env_placeholders(text: &str) -> Result<String, AppError> {
     Ok(expanded.into_owned())
 }
 
-fn parse_config_entries(
+fn parse_secret_string_map(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<BTreeMap<String, RedactedSecret>, AppError> {
+    let mut out = BTreeMap::new();
+    if let Some(map) = obj.get(field).and_then(Value::as_object) {
+        for (k, v) in map {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), RedactedSecret::new(expand_env_placeholders(s)?));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_stdio_entry(
+    entry_name: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<LoadedTarget, AppError> {
+    let cmd = expand_env_placeholders(
+        obj.get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )?;
+    let mut args = Vec::new();
+    if let Some(arr) = obj.get("args").and_then(Value::as_array) {
+        for a in arr {
+            if let Some(s) = a.as_str() {
+                args.push(expand_env_placeholders(s)?);
+            }
+        }
+    }
+    let stdio_env = parse_secret_string_map(obj, "env")?;
+    Ok(LoadedTarget {
+        suggested_name: derive_session_name(entry_name),
+        spec: SessionTargetSpec::Stdio { command: cmd, args },
+        headers: BTreeMap::new(),
+        stdio_env,
+    })
+}
+
+fn parse_http_entry(
+    entry_name: &str,
+    url_raw: &str,
+    obj: &serde_json::Map<String, Value>,
+    cli_headers: &[(String, RedactedSecret)],
+) -> Result<LoadedTarget, AppError> {
+    let url = normalize_server_url(&expand_env_placeholders(url_raw)?)?;
+    let mut headers = parse_secret_string_map(obj, "headers")?;
+    for (k, v) in cli_headers {
+        headers.insert(k.clone(), v.clone());
+    }
+    Ok(LoadedTarget {
+        suggested_name: derive_session_name(entry_name),
+        spec: SessionTargetSpec::Http { url },
+        headers,
+        stdio_env: BTreeMap::new(),
+    })
+}
+
+fn check_untrusted_cwd_env_guard(
     path: &Path,
+    entry_name: &str,
+    entry_val: &Value,
     entry_filter: Option<&str>,
-    is_bulk: bool,
     untrusted_cwd: bool,
-    opts: &ConfigLoadOptions,
+    trust_cwd_config: bool,
     warnings: &mut Vec<String>,
-) -> Result<Vec<LoadedTarget>, AppError> {
+) -> Result<bool, AppError> {
+    let entry_raw = serde_json::to_string(entry_val).unwrap_or_default();
+    let vars = contains_env_placeholder(&entry_raw);
+    if !(untrusted_cwd && !trust_cwd_config && !vars.is_empty()) {
+        return Ok(true);
+    }
+    let msg = format!(
+        "Skipped untrusted cwd config entry `{entry_name}` in `{}` referencing env var(s): {}. Pass `--trust-cwd-config` or specify the file explicitly to allow.",
+        path.display(),
+        vars.join(", ")
+    );
+    if entry_filter.is_some() {
+        return Err(AppError::auth(
+            msg,
+            Some(format!(
+                "Run `tea-mcp session connect {}:{entry_name} --trust-cwd-config`.",
+                path.display()
+            )),
+        ));
+    }
+    warnings.push(msg);
+    Ok(false)
+}
+
+fn read_config_servers_map(path: &Path) -> Result<serde_json::Map<String, Value>, AppError> {
     let raw = std::fs::read_to_string(path).map_err(|e| {
         AppError::usage(
             format!("Failed to read config `{}`: {e}", path.display()),
@@ -188,11 +273,10 @@ fn parse_config_entries(
             Some("Fix JSON syntax in the MCP configuration file.".into()),
         )
     })?;
-
-    let servers = root
-        .get("mcpServers")
+    root.get("mcpServers")
         .or_else(|| root.get("servers"))
         .and_then(Value::as_object)
+        .cloned()
         .ok_or_else(|| {
             AppError::usage(
                 format!(
@@ -201,43 +285,38 @@ fn parse_config_entries(
                 ),
                 Some("Ensure the file uses standard MCP JSON config format.".into()),
             )
-        })?;
+        })
+}
 
+fn parse_config_entries(
+    path: &Path,
+    entry_filter: Option<&str>,
+    is_bulk: bool,
+    untrusted_cwd: bool,
+    opts: &ConfigLoadOptions,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<LoadedTarget>, AppError> {
+    let servers = read_config_servers_map(path)?;
     let mut targets = Vec::new();
-    for (entry_name, entry_val) in servers {
-        if let Some(wanted) = entry_filter
-            && entry_name != wanted
-        {
+    for (entry_name, entry_val) in &servers {
+        if entry_filter.is_some_and(|w| entry_name != w) {
             continue;
         }
         let Some(obj) = entry_val.as_object() else {
             continue;
         };
-
-        // Check for `${VAR}` references in untrusted cwd configs.
-        let entry_raw = serde_json::to_string(entry_val).unwrap_or_default();
-        let vars = contains_env_placeholder(&entry_raw);
-        if untrusted_cwd && !opts.trust_cwd_config && !vars.is_empty() {
-            let msg = format!(
-                "Skipped untrusted cwd config entry `{entry_name}` in `{}` referencing env var(s): {}. Pass `--trust-cwd-config` or specify the file explicitly to allow.",
-                path.display(),
-                vars.join(", ")
-            );
-            if entry_filter.is_some() {
-                return Err(AppError::auth(
-                    msg,
-                    Some(format!(
-                        "Run `tea-mcp session connect {}:{entry_name} --trust-cwd-config`.",
-                        path.display()
-                    )),
-                ));
-            }
-            warnings.push(msg);
+        if !check_untrusted_cwd_env_guard(
+            path,
+            entry_name,
+            entry_val,
+            entry_filter,
+            untrusted_cwd,
+            opts.trust_cwd_config,
+            warnings,
+        )? {
             continue;
         }
-
-        let is_stdio = obj.get("command").and_then(Value::as_str).is_some();
-        if is_stdio {
+        if obj.get("command").and_then(Value::as_str).is_some() {
             if is_bulk && !opts.allow_stdio_in_bulk {
                 warnings.push(format!(
                     "Skipped local stdio entry `{entry_name}` in `{}` during bulk connect (pass `--stdio` to include local commands).",
@@ -245,53 +324,14 @@ fn parse_config_entries(
                 ));
                 continue;
             }
-            let cmd = expand_env_placeholders(
-                obj.get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            )?;
-            let mut args = Vec::new();
-            if let Some(arr) = obj.get("args").and_then(Value::as_array) {
-                for a in arr {
-                    if let Some(s) = a.as_str() {
-                        args.push(expand_env_placeholders(s)?);
-                    }
-                }
-            }
-            let mut stdio_env = BTreeMap::new();
-            if let Some(env_map) = obj.get("env").and_then(Value::as_object) {
-                for (k, v) in env_map {
-                    if let Some(s) = v.as_str() {
-                        stdio_env
-                            .insert(k.clone(), RedactedSecret::new(expand_env_placeholders(s)?));
-                    }
-                }
-            }
-            targets.push(LoadedTarget {
-                suggested_name: derive_session_name(entry_name),
-                spec: SessionTargetSpec::Stdio { command: cmd, args },
-                headers: BTreeMap::new(),
-                stdio_env,
-            });
+            targets.push(parse_stdio_entry(entry_name, obj)?);
         } else if let Some(url_raw) = obj.get("url").and_then(Value::as_str) {
-            let url = normalize_server_url(&expand_env_placeholders(url_raw)?)?;
-            let mut headers = BTreeMap::new();
-            if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
-                for (k, v) in hmap {
-                    if let Some(s) = v.as_str() {
-                        headers.insert(k.clone(), RedactedSecret::new(expand_env_placeholders(s)?));
-                    }
-                }
-            }
-            for (k, v) in &opts.cli_headers {
-                headers.insert(k.clone(), v.clone());
-            }
-            targets.push(LoadedTarget {
-                suggested_name: derive_session_name(entry_name),
-                spec: SessionTargetSpec::Http { url },
-                headers,
-                stdio_env: BTreeMap::new(),
-            });
+            targets.push(parse_http_entry(
+                entry_name,
+                url_raw,
+                obj,
+                &opts.cli_headers,
+            )?);
         }
     }
 
@@ -303,7 +343,6 @@ fn parse_config_entries(
             Some("Check the entry key under `mcpServers`.".into()),
         ));
     }
-
     Ok(targets)
 }
 

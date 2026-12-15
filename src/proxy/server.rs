@@ -355,13 +355,12 @@ fn verify_bearer_constant_time(header_val: Option<&str>, expected_digest: &[u8; 
     got_digest.as_slice().ct_eq(expected_digest).into()
 }
 
-pub async fn start_proxy_server(
-    config: ProxyConfig,
-    upstream: Arc<dyn McpUpstream>,
-    notifications: broadcast::Sender<McpNotification>,
-) -> Result<ProxyHandle, AppError> {
-    let spec = parse_proxy_bind(&config.bind)?;
-    let validated_token = match config.bearer_token {
+fn validate_proxy_token(
+    bind: &str,
+    is_loopback: bool,
+    bearer_token: Option<RedactedSecret>,
+) -> Result<Option<RedactedSecret>, AppError> {
+    let validated = match bearer_token {
         Some(t) if t.expose().trim().is_empty() => {
             return Err(AppError::auth(
                 "Proxy bearer token cannot be empty or whitespace-only.",
@@ -370,20 +369,17 @@ pub async fn start_proxy_server(
         }
         other => other,
     };
-    if !spec.is_loopback && validated_token.is_none() {
+    if !is_loopback && validated.is_none() {
         return Err(AppError::auth(
-            format!(
-                "Refusing to bind `--proxy {}` on non-loopback interface without bearer token.",
-                config.bind
-            ),
-            Some(
-                "Provide `--proxy-bearer-token-stdin` or `TEA_MCP_PROXY_BEARER_TOKEN`, or bind to `127.0.0.1`."
-                    .into(),
-            ),
+            format!("Refusing to bind `--proxy {bind}` on non-loopback interface without bearer token."),
+            Some("Provide `--proxy-bearer-token-stdin` or `TEA_MCP_PROXY_BEARER_TOKEN`, or bind to `127.0.0.1`.".into()),
         ));
     }
+    Ok(validated)
+}
 
-    if let Ok(mut guard) = config.upstream_secrets.write() {
+fn expand_proxy_secret_variants(secrets: &RwLock<Vec<String>>) {
+    if let Ok(mut guard) = secrets.write() {
         let initial: Vec<String> = guard.clone();
         for s in initial {
             let mut variants = Vec::new();
@@ -395,6 +391,44 @@ pub async fn start_proxy_server(
             }
         }
     }
+}
+
+fn build_proxy_router(
+    service: StreamableHttpService<ProxyServerHandler, LocalSessionManager>,
+    validated_token: Option<RedactedSecret>,
+) -> Router {
+    let app = Router::new().nest_service("/mcp", service);
+    let Some(token) = validated_token else {
+        return app;
+    };
+    let expected_digest: [u8; 32] = Sha256::digest(token.expose().trim().as_bytes()).into();
+    app.layer(middleware::from_fn(
+        move |req: Request, next: Next| async move {
+            let auth_hdr = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            if !verify_bearer_constant_time(auth_hdr, &expected_digest) {
+                return Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(header::WWW_AUTHENTICATE, "Bearer")
+                    .body(Body::from("Unauthorized"))
+                    .unwrap();
+            }
+            next.run(req).await
+        },
+    ))
+}
+
+pub async fn start_proxy_server(
+    config: ProxyConfig,
+    upstream: Arc<dyn McpUpstream>,
+    notifications: broadcast::Sender<McpNotification>,
+) -> Result<ProxyHandle, AppError> {
+    let spec = parse_proxy_bind(&config.bind)?;
+    let validated_token =
+        validate_proxy_token(&config.bind, spec.is_loopback, config.bearer_token)?;
+    expand_proxy_secret_variants(&config.upstream_secrets);
 
     let mut http_cfg = StreamableHttpServerConfig::default();
     if spec.is_wildcard {
@@ -412,27 +446,7 @@ pub async fn start_proxy_server(
     };
     let service: StreamableHttpService<ProxyServerHandler, LocalSessionManager> =
         StreamableHttpService::new(move || Ok(handler.clone()), Default::default(), http_cfg);
-
-    let mut app = Router::new().nest_service("/mcp", service);
-    if let Some(token) = validated_token {
-        let expected_digest: [u8; 32] = Sha256::digest(token.expose().trim().as_bytes()).into();
-        app = app.layer(middleware::from_fn(
-            move |req: Request, next: Next| async move {
-                let auth_hdr = req
-                    .headers()
-                    .get(header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok());
-                if !verify_bearer_constant_time(auth_hdr, &expected_digest) {
-                    return Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .header(header::WWW_AUTHENTICATE, "Bearer")
-                        .body(Body::from("Unauthorized"))
-                        .unwrap();
-                }
-                next.run(req).await
-            },
-        ));
-    }
+    let app = build_proxy_router(service, validated_token);
 
     let bind_addr = if spec.host.contains(':') && !spec.host.starts_with('[') {
         format!("[{}]:{}", spec.host, spec.port)

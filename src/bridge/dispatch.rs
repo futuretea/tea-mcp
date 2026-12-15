@@ -1,55 +1,15 @@
 use std::path::Path;
-use std::sync::Arc;
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::error::AppError;
-use crate::mcp::McpUpstream;
 use crate::storage::atomic_write_bytes;
 use crate::storage::sessions::ResourceSubscriptionRecord;
 
-use super::daemon::BridgeState;
-use super::protocol::{
-    IpcError, IpcMethod, IpcRequest, IpcResponse, append_redacted_log, extract_resource_bytes,
-};
-
-pub(crate) async fn sync_resource_to_file(
-    upstream: &Arc<dyn McpUpstream>,
-    uri: &str,
-    abs_path: &Path,
-    log_path: &Path,
-    secrets: &[String],
-) {
-    match upstream.read_resource(uri).await {
-        Ok(res) => {
-            let bytes = extract_resource_bytes(&res);
-            if let Err(err) = atomic_write_bytes(abs_path, &bytes, false) {
-                append_redacted_log(
-                    log_path,
-                    "error",
-                    &format!(
-                        "Failed to write subscribed resource `{uri}` to `{}`: {}",
-                        abs_path.display(),
-                        err.message
-                    ),
-                    secrets,
-                );
-            }
-        }
-        Err(err) => {
-            append_redacted_log(
-                log_path,
-                "error",
-                &format!(
-                    "Failed to read subscribed resource `{uri}`: {}",
-                    err.message
-                ),
-                secrets,
-            );
-        }
-    }
-}
+use super::protocol::{IpcError, IpcMethod, IpcRequest, IpcResponse, extract_resource_bytes};
+use super::state::BridgeState;
 
 pub(crate) async fn handle_ipc_connection(
     stream: interprocess::local_socket::tokio::Stream,
@@ -61,47 +21,128 @@ pub(crate) async fn handle_ipc_connection(
     if reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
         return;
     }
-    let req: IpcRequest = match serde_json::from_str(line.trim()) {
-        Ok(r) => r,
-        Err(e) => {
-            let resp = IpcResponse {
-                id: String::new(),
+    let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
+        Ok(req) => match dispatch_ipc(&state, req.payload).await {
+            Ok(data) => IpcResponse {
+                id: req.id,
+                ok: true,
+                data: Some(data),
+                error: None,
+            },
+            Err(err) => IpcResponse {
+                id: req.id,
                 ok: false,
                 data: None,
-                error: Some(IpcError {
-                    code: 1,
-                    category: "ipc".into(),
-                    message: format!("Malformed IPC request: {e}"),
-                    retryable: false,
-                    hint: None,
-                }),
-            };
-            if let Ok(mut out) = serde_json::to_string(&resp) {
-                out.push('\n');
-                let _ = write_half.write_all(out.as_bytes()).await;
-            }
-            return;
-        }
-    };
-
-    let resp = match dispatch_ipc(&state, req.payload).await {
-        Ok(data) => IpcResponse {
-            id: req.id,
-            ok: true,
-            data: Some(data),
-            error: None,
+                error: Some(IpcError::from(&err)),
+            },
         },
-        Err(err) => IpcResponse {
-            id: req.id,
+        Err(e) => IpcResponse {
+            id: String::new(),
             ok: false,
             data: None,
-            error: Some(IpcError::from(&err)),
+            error: Some(IpcError {
+                code: 1,
+                category: "ipc".into(),
+                message: format!("Malformed IPC request: {e}"),
+                retryable: false,
+                hint: None,
+            }),
         },
     };
     if let Ok(mut out) = serde_json::to_string(&resp) {
         out.push('\n');
         let _ = write_half.write_all(out.as_bytes()).await;
         let _ = write_half.flush().await;
+    }
+}
+
+fn serialize_ipc<T: Serialize>(value: T, label: &str) -> Result<Value, AppError> {
+    serde_json::to_value(value)
+        .map_err(|e| AppError::server(format!("Serialize {label} failed: {e}"), None))
+}
+
+async fn handle_subscribe_resource(
+    state: &BridgeState,
+    uri: String,
+    abs_path: String,
+) -> Result<Value, AppError> {
+    let path = Path::new(&abs_path);
+    if let Some(parent) = path.parent()
+        && !parent.exists()
+    {
+        return Err(AppError::usage(
+            format!(
+                "Subscription target directory `{}` does not exist.",
+                parent.display()
+            ),
+            Some("Create the parent directory before subscribing.".into()),
+        ));
+    }
+    state.upstream.subscribe_resource(&uri).await?;
+    let read_res = state.upstream.read_resource(&uri).await?;
+    let bytes = extract_resource_bytes(&read_res);
+    atomic_write_bytes(path, &bytes, false)?;
+    let sub_rec = ResourceSubscriptionRecord {
+        uri: uri.clone(),
+        abs_path: abs_path.clone(),
+    };
+    {
+        let mut subs = state.subscriptions.write().await;
+        subs.retain(|s| !(s.uri == uri && s.abs_path == abs_path));
+        subs.push(sub_rec.clone());
+    }
+    state.store.update_sessions(|reg| {
+        if let Some(rec) = reg.sessions.get_mut(&state.frame.session_name) {
+            rec.subscriptions
+                .retain(|s| !(s.uri == uri && s.abs_path == abs_path));
+            rec.subscriptions.push(sub_rec);
+        }
+        Ok(())
+    })?;
+    Ok(json!({ "uri": uri, "file": abs_path, "bytes": bytes.len() }))
+}
+
+async fn handle_unsubscribe_resource(state: &BridgeState, uri: String) -> Result<Value, AppError> {
+    state.upstream.unsubscribe_resource(&uri).await?;
+    {
+        let mut subs = state.subscriptions.write().await;
+        subs.retain(|s| s.uri != uri);
+    }
+    state.store.update_sessions(|reg| {
+        if let Some(rec) = reg.sessions.get_mut(&state.frame.session_name) {
+            rec.subscriptions.retain(|s| s.uri != uri);
+        }
+        Ok(())
+    })?;
+    Ok(json!({ "uri": uri, "unsubscribed": true }))
+}
+
+async fn dispatch_resource_or_prompt(
+    state: &BridgeState,
+    method: IpcMethod,
+) -> Result<Value, AppError> {
+    match method {
+        IpcMethod::ListResources => {
+            serialize_ipc(state.upstream.list_resources().await?, "resources")
+        }
+        IpcMethod::ListResourceTemplates => {
+            serialize_ipc(state.upstream.list_resource_templates().await?, "templates")
+        }
+        IpcMethod::ReadResource { uri } => {
+            serialize_ipc(state.upstream.read_resource(&uri).await?, "resource")
+        }
+        IpcMethod::SubscribeResource { uri, abs_path } => {
+            handle_subscribe_resource(state, uri, abs_path).await
+        }
+        IpcMethod::UnsubscribeResource { uri } => handle_unsubscribe_resource(state, uri).await,
+        IpcMethod::ListPrompts => serialize_ipc(state.upstream.list_prompts().await?, "prompts"),
+        IpcMethod::GetPrompt { name, arguments } => {
+            serialize_ipc(state.upstream.get_prompt(&name, arguments).await?, "prompt")
+        }
+        IpcMethod::Complete { params } => {
+            serialize_ipc(state.upstream.complete(params).await?, "completion")
+        }
+        _ => unreachable!("handled in dispatch_ipc"),
     }
 }
 
@@ -126,99 +167,15 @@ async fn dispatch_ipc(state: &BridgeState, method: IpcMethod) -> Result<Value, A
             state.upstream.set_log_level(&level).await?;
             Ok(json!({ "level": level }))
         }
-        IpcMethod::ListTools => {
-            let tools = state.upstream.list_tools().await?;
-            serde_json::to_value(tools)
-                .map_err(|e| AppError::server(format!("Serialize tools failed: {e}"), None))
-        }
-        IpcMethod::CallTool { name, arguments } => {
-            let res = state.upstream.call_tool(&name, arguments).await?;
-            serde_json::to_value(res)
-                .map_err(|e| AppError::server(format!("Serialize tool result failed: {e}"), None))
-        }
-        IpcMethod::ListResources => {
-            let list = state.upstream.list_resources().await?;
-            serde_json::to_value(list)
-                .map_err(|e| AppError::server(format!("Serialize resources failed: {e}"), None))
-        }
-        IpcMethod::ListResourceTemplates => {
-            let list = state.upstream.list_resource_templates().await?;
-            serde_json::to_value(list)
-                .map_err(|e| AppError::server(format!("Serialize templates failed: {e}"), None))
-        }
-        IpcMethod::ReadResource { uri } => {
-            let res = state.upstream.read_resource(&uri).await?;
-            serde_json::to_value(res)
-                .map_err(|e| AppError::server(format!("Serialize resource failed: {e}"), None))
-        }
-        IpcMethod::SubscribeResource { uri, abs_path } => {
-            let path = Path::new(&abs_path);
-            if let Some(parent) = path.parent()
-                && !parent.exists()
-            {
-                return Err(AppError::usage(
-                    format!(
-                        "Subscription target directory `{}` does not exist.",
-                        parent.display()
-                    ),
-                    Some("Create the parent directory before subscribing.".into()),
-                ));
-            }
-            state.upstream.subscribe_resource(&uri).await?;
-            let read_res = state.upstream.read_resource(&uri).await?;
-            let bytes = extract_resource_bytes(&read_res);
-            atomic_write_bytes(path, &bytes, false)?;
-            let sub_rec = ResourceSubscriptionRecord {
-                uri: uri.clone(),
-                abs_path: abs_path.clone(),
-            };
-            {
-                let mut subs = state.subscriptions.write().await;
-                subs.retain(|s| !(s.uri == uri && s.abs_path == abs_path));
-                subs.push(sub_rec.clone());
-            }
-            state.store.update_sessions(|reg| {
-                if let Some(rec) = reg.sessions.get_mut(&state.frame.session_name) {
-                    rec.subscriptions
-                        .retain(|s| !(s.uri == uri && s.abs_path == abs_path));
-                    rec.subscriptions.push(sub_rec);
-                }
-                Ok(())
-            })?;
-            Ok(json!({ "uri": uri, "file": abs_path, "bytes": bytes.len() }))
-        }
-        IpcMethod::UnsubscribeResource { uri } => {
-            state.upstream.unsubscribe_resource(&uri).await?;
-            {
-                let mut subs = state.subscriptions.write().await;
-                subs.retain(|s| s.uri != uri);
-            }
-            state.store.update_sessions(|reg| {
-                if let Some(rec) = reg.sessions.get_mut(&state.frame.session_name) {
-                    rec.subscriptions.retain(|s| s.uri != uri);
-                }
-                Ok(())
-            })?;
-            Ok(json!({ "uri": uri, "unsubscribed": true }))
-        }
-        IpcMethod::ListPrompts => {
-            let list = state.upstream.list_prompts().await?;
-            serde_json::to_value(list)
-                .map_err(|e| AppError::server(format!("Serialize prompts failed: {e}"), None))
-        }
-        IpcMethod::GetPrompt { name, arguments } => {
-            let res = state.upstream.get_prompt(&name, arguments).await?;
-            serde_json::to_value(res)
-                .map_err(|e| AppError::server(format!("Serialize prompt failed: {e}"), None))
-        }
-        IpcMethod::Complete { params } => {
-            let res = state.upstream.complete(params).await?;
-            serde_json::to_value(res)
-                .map_err(|e| AppError::server(format!("Serialize completion failed: {e}"), None))
-        }
+        IpcMethod::ListTools => serialize_ipc(state.upstream.list_tools().await?, "tools"),
+        IpcMethod::CallTool { name, arguments } => serialize_ipc(
+            state.upstream.call_tool(&name, arguments).await?,
+            "tool result",
+        ),
         IpcMethod::Shutdown => {
             let _ = state.shutdown_tx.try_send(());
             Ok(json!({ "shutdown": true }))
         }
+        other => dispatch_resource_or_prompt(state, other).await,
     }
 }

@@ -1,7 +1,9 @@
 pub mod auth;
+pub mod clean;
 pub mod mcp_ops;
 pub mod misc;
 pub mod session;
+mod session_connect;
 pub mod session_logs;
 
 use std::io::{IsTerminal, Read};
@@ -155,7 +157,7 @@ pub async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
         }
         Some(Command::Grep(args)) => misc::run_grep(&ctx, args).await,
         Some(Command::Clean(args)) => {
-            misc::run_clean(&ctx, args).await?;
+            clean::run_clean(&ctx, args).await?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Completion { shell }) => {

@@ -2,7 +2,7 @@ pub mod credentials;
 pub mod sessions;
 
 use crate::error::AppError;
-use crate::paths::create_private_dir;
+use crate::paths::{create_private_dir, ensure_dir_exists};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -31,32 +31,51 @@ pub fn acquire_exclusive_lock(lock_path: &Path) -> Result<File, AppError> {
     Ok(file)
 }
 
-/// Atomically write bytes via same-directory tempfile + sync_all + persist.
-/// When `restricted` is true, enforces owner-only permissions (Unix `0600` pre-write;
-/// Windows current-user-only DACL via `icacls`).
-pub fn atomic_write_bytes(target: &Path, data: &[u8], restricted: bool) -> Result<(), AppError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    if restricted {
-        create_private_dir(parent).map_err(|e| {
+fn apply_restricted_file_perms(
+    #[allow(unused_variables)] file: &File,
+    path: &Path,
+) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| AppError::server(format!("Failed to set 0600 permissions: {e}"), None))?;
+    }
+    #[cfg(windows)]
+    {
+        crate::paths::restrict_windows_acl(path, false).map_err(|e| {
             AppError::server(
                 format!(
-                    "Failed to create parent directory `{}`: {e}",
-                    parent.display()
-                ),
-                None,
-            )
-        })?;
-    } else {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            AppError::server(
-                format!(
-                    "Failed to create parent directory `{}`: {e}",
-                    parent.display()
+                    "Failed to restrict Windows ACL on `{}`: {e}",
+                    path.display()
                 ),
                 None,
             )
         })?;
     }
+    Ok(())
+}
+
+/// Atomically write bytes via same-directory tempfile + sync_all + persist.
+/// When `restricted` is true, enforces owner-only permissions (Unix `0600` pre-write;
+/// Windows current-user-only DACL via `icacls`).
+pub fn atomic_write_bytes(target: &Path, data: &[u8], restricted: bool) -> Result<(), AppError> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let dir_res = if restricted {
+        create_private_dir(parent)
+    } else {
+        ensure_dir_exists(parent)
+    };
+    dir_res.map_err(|e| {
+        AppError::server(
+            format!(
+                "Failed to create parent directory `{}`: {e}",
+                parent.display()
+            ),
+            None,
+        )
+    })?;
 
     let mut tmp = NamedTempFile::new_in(parent).map_err(|e| {
         AppError::server(
@@ -67,28 +86,8 @@ pub fn atomic_write_bytes(target: &Path, data: &[u8], restricted: bool) -> Resul
             None,
         )
     })?;
-
     if restricted {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            tmp.as_file().set_permissions(perms).map_err(|e| {
-                AppError::server(format!("Failed to set 0600 permissions: {e}"), None)
-            })?;
-        }
-        #[cfg(windows)]
-        {
-            crate::paths::restrict_windows_acl(tmp.path(), false).map_err(|e| {
-                AppError::server(
-                    format!(
-                        "Failed to restrict Windows ACL on `{}`: {e}",
-                        tmp.path().display()
-                    ),
-                    None,
-                )
-            })?;
-        }
+        apply_restricted_file_perms(tmp.as_file(), tmp.path())?;
     }
 
     tmp.write_all(data)
@@ -119,6 +118,5 @@ pub fn atomic_write_bytes(target: &Path, data: &[u8], restricted: bool) -> Resul
             )
         })?;
     }
-
     Ok(())
 }

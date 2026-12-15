@@ -74,6 +74,153 @@ where
     }
 }
 
+fn register_secret_in_sink(sink: &std::sync::RwLock<Vec<String>>, raw: &str) {
+    if let Ok(mut guard) = sink.write() {
+        let mut variants = Vec::new();
+        push_secret_variants(&mut variants, raw);
+        for v in variants {
+            if !guard.contains(&v) {
+                guard.push(v);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_http_target(
+    url: String,
+    headers: HashMap<String, crate::error::RedactedSecret>,
+    timeout: Duration,
+    insecure: bool,
+    auth_manager: Option<rmcp::transport::auth::AuthorizationManager>,
+    profile_hint: Option<&str>,
+    known_secrets: &std::sync::RwLock<Vec<String>>,
+    notify_tx: &mpsc::Sender<McpNotification>,
+    warnings: &mut Vec<String>,
+) -> Result<RunningService<RoleClient, TeaClientHandler>, AppError> {
+    let mut custom_headers = HashMap::new();
+    for (k, v) in &headers {
+        register_secret_in_sink(known_secrets, v.expose());
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| AppError::usage(format!("Invalid HTTP header name `{k}`: {e}"), None))?;
+        let val = HeaderValue::from_str(v.expose()).map_err(|e| {
+            AppError::usage(format!("Invalid HTTP header value for `{k}`: {e}"), None)
+        })?;
+        custom_headers.insert(name, val);
+    }
+
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if insecure {
+        warnings.push(
+            "WARNING: TLS certificate verification is disabled (`--insecure`). Do not use in production."
+                .to_string(),
+        );
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    let http_client = builder.build().map_err(|e| {
+        AppError::network(
+            "http_client_init",
+            format!("Failed to build HTTP client: {e}"),
+            false,
+            None,
+        )
+    })?;
+
+    let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(url);
+    transport_cfg.custom_headers = custom_headers;
+    transport_cfg.reinit_on_expired_session = false;
+    let secrets_snap = known_secrets.read().map(|g| g.clone()).unwrap_or_default();
+
+    if let Some(mgr) = auth_manager {
+        let auth_client = AuthClient::new(http_client, mgr);
+        connect_with_auto_fallback(
+            || {
+                Ok(StreamableHttpClientTransport::with_client(
+                    auth_client.clone(),
+                    transport_cfg.clone(),
+                ))
+            },
+            notify_tx,
+            timeout,
+            &secrets_snap,
+            profile_hint,
+        )
+        .await
+    } else {
+        connect_with_auto_fallback(
+            || {
+                Ok(StreamableHttpClientTransport::with_client(
+                    http_client.clone(),
+                    transport_cfg.clone(),
+                ))
+            },
+            notify_tx,
+            timeout,
+            &secrets_snap,
+            profile_hint,
+        )
+        .await
+    }
+}
+
+async fn connect_stdio_target(
+    command: String,
+    args: Vec<String>,
+    env: HashMap<String, crate::error::RedactedSecret>,
+    timeout: Duration,
+    profile_hint: Option<&str>,
+    known_secrets: &std::sync::RwLock<Vec<String>>,
+    notify_tx: &mpsc::Sender<McpNotification>,
+) -> Result<RunningService<RoleClient, TeaClientHandler>, AppError> {
+    for v in env.values() {
+        register_secret_in_sink(known_secrets, v.expose());
+    }
+    let secrets_snap = known_secrets.read().map(|g| g.clone()).unwrap_or_default();
+    let tx_stderr = notify_tx.clone();
+    connect_with_auto_fallback(
+        || {
+            let mut cmd = Command::new(&command);
+            for var in crate::paths::SENSITIVE_TEA_MCP_ENV_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.args(&args);
+            for (k, v) in &env {
+                cmd.env(k, v.expose());
+            }
+            let (proc, stderr_opt) = TokioChildProcess::builder(cmd)
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| {
+                    AppError::network(
+                        "stdio_spawn",
+                        format!("Failed to spawn stdio server `{command}`: {e}"),
+                        false,
+                        Some("Verify the command is installed and executable.".into()),
+                    )
+                })?;
+            if let Some(stderr) = stderr_opt {
+                let tx = tx_stderr.clone();
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(stderr).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let _ = tx.try_send(McpNotification::LogMessage {
+                            level: "stderr".to_string(),
+                            logger: Some("stdio".to_string()),
+                            data: Value::String(line),
+                        });
+                    }
+                });
+            }
+            Ok(proc)
+        },
+        notify_tx,
+        timeout,
+        &secrets_snap,
+        profile_hint,
+    )
+    .await
+}
+
 pub async fn connect_rmcp(
     options: McpConnectOptions,
     notify_tx: mpsc::Sender<McpNotification>,
@@ -82,131 +229,31 @@ pub async fn connect_rmcp(
     let known_secrets = options
         .shared_secrets
         .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(Vec::new())));
-    let register_secret = |raw: &str| {
-        if let Ok(mut guard) = known_secrets.write() {
-            let mut variants = Vec::new();
-            push_secret_variants(&mut variants, raw);
-            for v in variants {
-                if !guard.contains(&v) {
-                    guard.push(v);
-                }
-            }
-        }
-    };
 
     let running = match options.target {
         McpTransportTarget::Http { url, headers } => {
-            let mut custom_headers = HashMap::new();
-            for (k, v) in &headers {
-                register_secret(v.expose());
-                let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-                    AppError::usage(format!("Invalid HTTP header name `{k}`: {e}"), None)
-                })?;
-                let val = HeaderValue::from_str(v.expose()).map_err(|e| {
-                    AppError::usage(format!("Invalid HTTP header value for `{k}`: {e}"), None)
-                })?;
-                custom_headers.insert(name, val);
-            }
-
-            let mut builder = reqwest::Client::builder().timeout(options.timeout);
-            if options.insecure {
-                warnings.push(
-                    "WARNING: TLS certificate verification is disabled (`--insecure`). Do not use in production."
-                        .to_string(),
-                );
-                builder = builder.danger_accept_invalid_certs(true);
-            }
-            let http_client = builder.build().map_err(|e| {
-                AppError::network(
-                    "http_client_init",
-                    format!("Failed to build HTTP client: {e}"),
-                    false,
-                    None,
-                )
-            })?;
-
-            let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(url);
-            transport_cfg.custom_headers = custom_headers;
-            transport_cfg.reinit_on_expired_session = false;
-            let secrets_snap = known_secrets.read().map(|g| g.clone()).unwrap_or_default();
-
-            if let Some(auth_manager) = options.auth_manager {
-                let auth_client = AuthClient::new(http_client, auth_manager);
-                connect_with_auto_fallback(
-                    || {
-                        Ok(StreamableHttpClientTransport::with_client(
-                            auth_client.clone(),
-                            transport_cfg.clone(),
-                        ))
-                    },
-                    &notify_tx,
-                    options.timeout,
-                    &secrets_snap,
-                    options.profile_hint.as_deref(),
-                )
-                .await?
-            } else {
-                connect_with_auto_fallback(
-                    || {
-                        Ok(StreamableHttpClientTransport::with_client(
-                            http_client.clone(),
-                            transport_cfg.clone(),
-                        ))
-                    },
-                    &notify_tx,
-                    options.timeout,
-                    &secrets_snap,
-                    options.profile_hint.as_deref(),
-                )
-                .await?
-            }
+            connect_http_target(
+                url,
+                headers,
+                options.timeout,
+                options.insecure,
+                options.auth_manager,
+                options.profile_hint.as_deref(),
+                &known_secrets,
+                &notify_tx,
+                &mut warnings,
+            )
+            .await?
         }
         McpTransportTarget::Stdio { command, args, env } => {
-            for v in env.values() {
-                register_secret(v.expose());
-            }
-            let secrets_snap = known_secrets.read().map(|g| g.clone()).unwrap_or_default();
-            let tx_stderr = notify_tx.clone();
-            connect_with_auto_fallback(
-                || {
-                    let mut cmd = Command::new(&command);
-                    for var in crate::paths::SENSITIVE_TEA_MCP_ENV_VARS {
-                        cmd.env_remove(var);
-                    }
-                    cmd.args(&args);
-                    for (k, v) in &env {
-                        cmd.env(k, v.expose());
-                    }
-                    let (proc, stderr_opt) = TokioChildProcess::builder(cmd)
-                        .stderr(std::process::Stdio::piped())
-                        .spawn()
-                        .map_err(|e| {
-                            AppError::network(
-                                "stdio_spawn",
-                                format!("Failed to spawn stdio server `{command}`: {e}"),
-                                false,
-                                Some("Verify the command is installed and executable.".into()),
-                            )
-                        })?;
-                    if let Some(stderr) = stderr_opt {
-                        let tx = tx_stderr.clone();
-                        tokio::spawn(async move {
-                            let mut lines = BufReader::new(stderr).lines();
-                            while let Ok(Some(line)) = lines.next_line().await {
-                                let _ = tx.try_send(McpNotification::LogMessage {
-                                    level: "stderr".to_string(),
-                                    logger: Some("stdio".to_string()),
-                                    data: Value::String(line),
-                                });
-                            }
-                        });
-                    }
-                    Ok(proc)
-                },
-                &notify_tx,
+            connect_stdio_target(
+                command,
+                args,
+                env,
                 options.timeout,
-                &secrets_snap,
                 options.profile_hint.as_deref(),
+                &known_secrets,
+                &notify_tx,
             )
             .await?
         }
@@ -285,6 +332,28 @@ fn map_init_err(
     map_error_string(&format!("{err}"), secrets, profile_hint, false)
 }
 
+const AUTH_ERROR_MARKERS: &[&str] = &[
+    "401",
+    "403",
+    "unauthorized",
+    "forbidden",
+    "authrequired",
+    "auth required",
+];
+
+const TRANSPORT_ERROR_MARKERS: &[&str] = &[
+    "certificate",
+    "tls",
+    "handshake",
+    "connection refused",
+    "transport",
+    "closed",
+    "timeout",
+    "dns",
+    "broken pipe",
+    "reset by peer",
+];
+
 pub(crate) fn map_error_string(
     raw: &str,
     secrets: &[String],
@@ -294,13 +363,7 @@ pub(crate) fn map_error_string(
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let safe = redact_text(raw, &secret_refs);
     let lower = safe.to_lowercase();
-    if lower.contains("401")
-        || lower.contains("403")
-        || lower.contains("unauthorized")
-        || lower.contains("forbidden")
-        || lower.contains("authrequired")
-        || lower.contains("auth required")
-    {
+    if AUTH_ERROR_MARKERS.iter().any(|m| lower.contains(m)) {
         let hint = match profile_hint {
             Some(p) => format!(
                 "Re-authenticate profile `{p}` with `tea-mcp auth login <server-url> --profile {p}`."
@@ -311,17 +374,7 @@ pub(crate) fn map_error_string(
         return AppError::auth(format!("MCP authentication rejected: {safe}"), Some(hint));
     }
 
-    if lower.contains("certificate")
-        || lower.contains("tls")
-        || lower.contains("handshake")
-        || lower.contains("connection refused")
-        || lower.contains("transport")
-        || lower.contains("closed")
-        || lower.contains("timeout")
-        || lower.contains("dns")
-        || lower.contains("broken pipe")
-        || lower.contains("reset by peer")
-    {
+    if TRANSPORT_ERROR_MARKERS.iter().any(|m| lower.contains(m)) {
         let hint = if non_idempotent {
             "Connection interrupted during non-idempotent call; request was NOT replayed. Check `tea-mcp session logs`."
         } else if lower.contains("certificate") || lower.contains("tls") {

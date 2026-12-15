@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use interprocess::local_socket::ListenerOptions;
+use interprocess::local_socket::tokio::Listener as IpcListener;
 use interprocess::local_socket::tokio::prelude::*;
 use rmcp::transport::auth::AuthorizationManager;
-use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
 
@@ -17,30 +17,15 @@ use crate::mcp::{
     McpConnectOptions, McpNotification, McpTransportTarget, McpUpstream, connect_rmcp,
 };
 use crate::paths::AppPaths;
-use crate::proxy::server::{ProxyConfig, start_proxy_server};
+use crate::proxy::server::{ProxyConfig, ProxyHandle, start_proxy_server};
 use crate::storage::credentials::{CredentialBackend, build_credential_backend};
 use crate::storage::sessions::{
-    ResourceSubscriptionRecord, SessionRecord, SessionStatus, SessionStore, SessionTargetSpec,
-    acquire_bridge_liveness_lock,
+    SessionRecord, SessionStatus, SessionStore, SessionTargetSpec, acquire_bridge_liveness_lock,
 };
 
-use super::dispatch::{handle_ipc_connection, sync_resource_to_file};
+use super::dispatch::handle_ipc_connection;
 use super::protocol::{BridgeBootstrapFrame, append_redacted_log, to_socket_name};
-
-#[derive(Clone)]
-pub(crate) struct BridgeState {
-    pub(crate) frame: Arc<BridgeBootstrapFrame>,
-    pub(crate) upstream: Arc<dyn McpUpstream>,
-    pub(crate) store: SessionStore,
-    pub(crate) subscriptions: Arc<RwLock<Vec<ResourceSubscriptionRecord>>>,
-    pub(crate) secrets: Arc<StdRwLock<Vec<String>>>,
-    pub(crate) log_path: PathBuf,
-    pub(crate) shutdown_tx: mpsc::Sender<()>,
-}
-
-fn snapshot_secrets(secrets: &StdRwLock<Vec<String>>) -> Vec<String> {
-    secrets.read().map(|g| g.clone()).unwrap_or_default()
-}
+use super::state::{BridgeState, snapshot_secrets, spawn_notification_loop, sync_resource_to_file};
 
 pub async fn run_bridge_from_stdin(session_name: &str, state_dir: PathBuf) -> Result<(), AppError> {
     let mut raw = String::new();
@@ -170,21 +155,10 @@ pub async fn run_bridge_with_upstream(
     .await
 }
 
-pub async fn run_bridge_with_upstream_and_secrets(
-    frame: BridgeBootstrapFrame,
-    upstream: Arc<dyn McpUpstream>,
-    mut notify_rx: mpsc::Receiver<McpNotification>,
-    secrets: Arc<StdRwLock<Vec<String>>>,
-    keepalive_interval: Duration,
-    ready_tx: Option<oneshot::Sender<()>>,
-) -> Result<(), AppError> {
-    let paths = AppPaths::resolve(Some(frame.state_dir.clone()));
-    paths
-        .ensure_dirs()
-        .map_err(|e| AppError::server(format!("Failed to create bridge directories: {e}"), None))?;
-    let lock_path = paths.bridge_lock_file(&frame.session_name, &frame.instance_id);
-    let _liveness_lock = acquire_bridge_liveness_lock(&lock_path)?;
-
+fn bind_ipc_listener(
+    paths: &AppPaths,
+    frame: &BridgeBootstrapFrame,
+) -> Result<(String, IpcListener), AppError> {
     let ipc_endpoint = paths
         .ipc_endpoint(&frame.session_name, &frame.instance_id)
         .map_err(|e| {
@@ -218,26 +192,7 @@ pub async fn run_bridge_with_upstream_and_secrets(
         opts.mode(0o600)
     };
     #[cfg(windows)]
-    let opts = {
-        use interprocess::os::windows::local_socket::ListenerOptionsExt;
-        use interprocess::os::windows::security_descriptor::SecurityDescriptor;
-        let sid = crate::paths::windows_current_user_sid().map_err(|e| {
-            AppError::server(
-                format!("Failed to resolve current Windows user SID for Named Pipe ACL: {e}"),
-                None,
-            )
-        })?;
-        let sddl = crate::paths::build_windows_owner_only_sddl(&sid);
-        let wide = widestring::U16CString::from_str(&sddl)
-            .map_err(|e| AppError::server(format!("Invalid Windows SDDL string: {e}"), None))?;
-        let sd = SecurityDescriptor::deserialize(&wide).map_err(|e| {
-            AppError::server(
-                format!("Failed to build Windows Named Pipe security descriptor: {e}"),
-                None,
-            )
-        })?;
-        opts.security_descriptor(sd)
-    };
+    let opts = configure_windows_pipe_sd(opts)?;
     let listener = opts.create_tokio().map_err(|e| {
         AppError::server(
             format!("Failed to bind IPC listener `{ipc_endpoint}`: {e}"),
@@ -245,63 +200,97 @@ pub async fn run_bridge_with_upstream_and_secrets(
         )
     })?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ipc_endpoint, std::fs::Permissions::from_mode(0o600)).map_err(
-            |e| {
-                let _ = std::fs::remove_file(&ipc_endpoint);
-                AppError::server(
-                    format!(
-                        "Failed to enforce 0600 permissions on IPC socket `{ipc_endpoint}`: {e}"
-                    ),
-                    None,
-                )
-            },
-        )?;
-    }
+    enforce_unix_socket_mode(&ipc_endpoint)?;
+    Ok((ipc_endpoint, listener))
+}
 
-    let store = SessionStore::new(paths.clone());
-    let log_path = paths.session_log_file(&frame.session_name);
+#[cfg(windows)]
+fn configure_windows_pipe_sd(opts: ListenerOptions<'_>) -> Result<ListenerOptions<'_>, AppError> {
+    use interprocess::os::windows::local_socket::ListenerOptionsExt;
+    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+    let sid = crate::paths::windows_current_user_sid().map_err(|e| {
+        AppError::server(
+            format!("Failed to resolve current Windows user SID for Named Pipe ACL: {e}"),
+            None,
+        )
+    })?;
+    let sddl = crate::paths::build_windows_owner_only_sddl(&sid);
+    let wide = widestring::U16CString::from_str(&sddl)
+        .map_err(|e| AppError::server(format!("Invalid Windows SDDL string: {e}"), None))?;
+    let sd = SecurityDescriptor::deserialize(&wide).map_err(|e| {
+        AppError::server(
+            format!("Failed to build Windows Named Pipe security descriptor: {e}"),
+            None,
+        )
+    })?;
+    Ok(opts.security_descriptor(sd))
+}
+
+#[cfg(unix)]
+fn enforce_unix_socket_mode(ipc_endpoint: &str) -> Result<(), AppError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(ipc_endpoint, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+        let _ = std::fs::remove_file(ipc_endpoint);
+        AppError::server(
+            format!("Failed to enforce 0600 permissions on IPC socket `{ipc_endpoint}`: {e}"),
+            None,
+        )
+    })
+}
+
+async fn maybe_start_proxy(
+    frame: &BridgeBootstrapFrame,
+    upstream: &Arc<dyn McpUpstream>,
+    secrets: &Arc<StdRwLock<Vec<String>>>,
+    log_path: &Path,
+    proxy_notif_tx: &broadcast::Sender<McpNotification>,
+    ipc_endpoint: &str,
+) -> Result<Option<ProxyHandle>, AppError> {
+    let Some(bind) = &frame.proxy_bind else {
+        return Ok(None);
+    };
+    let handle = match start_proxy_server(
+        ProxyConfig {
+            bind: bind.clone(),
+            bearer_token: frame.proxy_bearer_token.clone(),
+            upstream_secrets: Arc::clone(secrets),
+        },
+        Arc::clone(upstream),
+        proxy_notif_tx.clone(),
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(err) => {
+            #[cfg(not(windows))]
+            let _ = std::fs::remove_file(ipc_endpoint);
+            #[cfg(windows)]
+            let _ = ipc_endpoint;
+            return Err(err);
+        }
+    };
+    let snap = snapshot_secrets(secrets);
+    append_redacted_log(
+        log_path,
+        "info",
+        &format!("Local proxy listening on http://{}/mcp", handle.addr),
+        &snap,
+    );
+    Ok(Some(handle))
+}
+
+fn persist_live_session(
+    store: &SessionStore,
+    frame: &BridgeBootstrapFrame,
+    upstream: &Arc<dyn McpUpstream>,
+    ipc_endpoint: &str,
+    lock_path: &Path,
+) -> Result<(), AppError> {
     let now = Utc::now();
     let mut header_names: Vec<String> = frame.headers.keys().cloned().collect();
     header_names.sort();
     let mut env_names: Vec<String> = frame.env.keys().cloned().collect();
     env_names.sort();
-
-    let (proxy_notif_tx, _) = broadcast::channel::<McpNotification>(128);
-    let mut proxy_handle = if let Some(bind) = &frame.proxy_bind {
-        let handle = match start_proxy_server(
-            ProxyConfig {
-                bind: bind.clone(),
-                bearer_token: frame.proxy_bearer_token.clone(),
-                upstream_secrets: Arc::clone(&secrets),
-            },
-            Arc::clone(&upstream),
-            proxy_notif_tx.clone(),
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                #[cfg(not(windows))]
-                {
-                    let _ = std::fs::remove_file(&ipc_endpoint);
-                }
-                return Err(err);
-            }
-        };
-        let snap = snapshot_secrets(&secrets);
-        append_redacted_log(
-            &log_path,
-            "info",
-            &format!("Local proxy listening on http://{}/mcp", handle.addr),
-            &snap,
-        );
-        Some(handle)
-    } else {
-        None
-    };
-
     let record = SessionRecord {
         name: frame.session_name.clone(),
         target: frame.target.clone(),
@@ -315,14 +304,14 @@ pub async fn run_bridge_with_upstream_and_secrets(
         subscriptions: frame.subscriptions.clone(),
         instance_id: frame.instance_id.clone(),
         bridge_pid: Some(std::process::id()),
-        ipc_endpoint: ipc_endpoint.clone(),
+        ipc_endpoint: ipc_endpoint.to_string(),
         bridge_lock_path: lock_path.to_string_lossy().into_owned(),
         protocol_version: Some(upstream.protocol_version()),
         status: SessionStatus::Live,
         created_at: now,
         last_seen_at: now,
     };
-    if let Err(err) = store.update_sessions(|reg| {
+    store.update_sessions(|reg| {
         let created = reg
             .sessions
             .get(&frame.session_name)
@@ -332,22 +321,20 @@ pub async fn run_bridge_with_upstream_and_secrets(
         next.created_at = created;
         reg.sessions.insert(frame.session_name.clone(), next);
         Ok(())
-    }) {
-        if let Some(proxy) = proxy_handle.take() {
-            proxy.shutdown();
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = std::fs::remove_file(&ipc_endpoint);
-        }
-        return Err(err);
-    }
+    })
+}
 
+async fn restore_subscriptions(
+    frame: &BridgeBootstrapFrame,
+    upstream: &Arc<dyn McpUpstream>,
+    secrets: &StdRwLock<Vec<String>>,
+    log_path: &Path,
+) {
     for sub in &frame.subscriptions {
         if let Err(err) = upstream.subscribe_resource(&sub.uri).await {
-            let snap = snapshot_secrets(&secrets);
+            let snap = snapshot_secrets(secrets);
             append_redacted_log(
-                &log_path,
+                log_path,
                 "warn",
                 &format!(
                     "Failed to restore subscription `{}`: {}",
@@ -357,17 +344,158 @@ pub async fn run_bridge_with_upstream_and_secrets(
             );
             continue;
         }
-        let snap = snapshot_secrets(&secrets);
+        let snap = snapshot_secrets(secrets);
         sync_resource_to_file(
-            &upstream,
+            upstream,
             &sub.uri,
             Path::new(&sub.abs_path),
-            &log_path,
+            log_path,
             &snap,
         )
         .await;
     }
+}
 
+/// Returns `true` if this bridge was superseded by a newer instance and should exit without closing upstream.
+async fn run_keepalive_tick(state: &BridgeState) -> bool {
+    let still_owner = state
+        .store
+        .load_sessions()
+        .ok()
+        .and_then(|reg| reg.sessions.get(&state.frame.session_name).cloned())
+        .is_some_and(|rec| rec.instance_id == state.frame.instance_id);
+    if !still_owner {
+        let snap = snapshot_secrets(&state.secrets);
+        append_redacted_log(
+            &state.log_path,
+            "info",
+            "Session superseded by newer Bridge instance; exiting without closing upstream",
+            &snap,
+        );
+        return true;
+    }
+    if let Err(err) = state.upstream.ping().await {
+        let snap = snapshot_secrets(&state.secrets);
+        append_redacted_log(
+            &state.log_path,
+            "warn",
+            &format!("Keepalive ping failed: {}", err.message),
+            &snap,
+        );
+    } else {
+        let _ = state.store.update_sessions(|reg| {
+            if let Some(rec) = reg.sessions.get_mut(&state.frame.session_name)
+                && rec.instance_id == state.frame.instance_id
+            {
+                rec.last_seen_at = Utc::now();
+                rec.status = SessionStatus::Live;
+            }
+            Ok(())
+        });
+    }
+    false
+}
+
+async fn run_bridge_event_loop(
+    listener: IpcListener,
+    state: BridgeState,
+    mut shutdown_rx: mpsc::Receiver<()>,
+    keepalive_interval: Duration,
+) -> bool {
+    let mut ticker = tokio::time::interval(keepalive_interval);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok(stream) => {
+                        let st = state.clone();
+                        tokio::spawn(async move { handle_ipc_connection(stream, st).await });
+                    }
+                    Err(e) => {
+                        let snap = snapshot_secrets(&state.secrets);
+                        append_redacted_log(&state.log_path, "error", &format!("IPC accept error: {e}"), &snap);
+                    }
+                }
+            }
+            _ = shutdown_rx.recv() => {
+                let snap = snapshot_secrets(&state.secrets);
+                append_redacted_log(&state.log_path, "info", "Bridge shutting down on IPC request", &snap);
+                return true;
+            }
+            _ = tokio::signal::ctrl_c() => {
+                let snap = snapshot_secrets(&state.secrets);
+                append_redacted_log(&state.log_path, "info", "Bridge received interrupt signal", &snap);
+                return true;
+            }
+            _ = ticker.tick() => {
+                if run_keepalive_tick(&state).await {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+async fn shutdown_bridge_resources(
+    notif_task: tokio::task::JoinHandle<()>,
+    mut proxy_handle: Option<ProxyHandle>,
+    upstream: &Arc<dyn McpUpstream>,
+    should_close_upstream: bool,
+    ipc_endpoint: &str,
+) {
+    notif_task.abort();
+    if let Some(handle) = proxy_handle.take() {
+        handle.shutdown();
+    }
+    if should_close_upstream {
+        let _ = upstream.close().await;
+    }
+    #[cfg(not(windows))]
+    let _ = std::fs::remove_file(ipc_endpoint);
+    #[cfg(windows)]
+    let _ = ipc_endpoint;
+}
+
+pub async fn run_bridge_with_upstream_and_secrets(
+    frame: BridgeBootstrapFrame,
+    upstream: Arc<dyn McpUpstream>,
+    notify_rx: mpsc::Receiver<McpNotification>,
+    secrets: Arc<StdRwLock<Vec<String>>>,
+    keepalive_interval: Duration,
+    ready_tx: Option<oneshot::Sender<()>>,
+) -> Result<(), AppError> {
+    let paths = AppPaths::resolve(Some(frame.state_dir.clone()));
+    paths
+        .ensure_dirs()
+        .map_err(|e| AppError::server(format!("Failed to create bridge directories: {e}"), None))?;
+    let lock_path = paths.bridge_lock_file(&frame.session_name, &frame.instance_id);
+    let _liveness_lock = acquire_bridge_liveness_lock(&lock_path)?;
+    let (ipc_endpoint, listener) = bind_ipc_listener(&paths, &frame)?;
+
+    let store = SessionStore::new(paths.clone());
+    let log_path = paths.session_log_file(&frame.session_name);
+    let (proxy_notif_tx, _) = broadcast::channel::<McpNotification>(128);
+    let mut proxy_handle = maybe_start_proxy(
+        &frame,
+        &upstream,
+        &secrets,
+        &log_path,
+        &proxy_notif_tx,
+        &ipc_endpoint,
+    )
+    .await?;
+
+    if let Err(err) = persist_live_session(&store, &frame, &upstream, &ipc_endpoint, &lock_path) {
+        if let Some(proxy) = proxy_handle.take() {
+            proxy.shutdown();
+        }
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_file(&ipc_endpoint);
+        return Err(err);
+    }
+
+    restore_subscriptions(&frame, &upstream, &secrets, &log_path).await;
     let snap = snapshot_secrets(&secrets);
     append_redacted_log(
         &log_path,
@@ -381,169 +509,31 @@ pub async fn run_bridge_with_upstream_and_secrets(
         &snap,
     );
 
-    let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(4);
+    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(4);
     let subscriptions = Arc::new(RwLock::new(frame.subscriptions.clone()));
     let state = BridgeState {
         frame: Arc::new(frame),
         upstream: Arc::clone(&upstream),
-        store: store.clone(),
-        subscriptions: Arc::clone(&subscriptions),
-        secrets: Arc::clone(&secrets),
-        log_path: log_path.clone(),
+        store,
+        subscriptions,
+        secrets,
+        log_path,
         shutdown_tx,
     };
-
-    let notif_state = state.clone();
-    let notif_broadcast = proxy_notif_tx;
-    let notif_task = tokio::spawn(async move {
-        while let Some(notif) = notify_rx.recv().await {
-            let _ = notif_broadcast.send(notif.clone());
-            let snap = snapshot_secrets(&notif_state.secrets);
-            match notif {
-                McpNotification::ResourceUpdated { uri } => {
-                    let targets: Vec<String> = notif_state
-                        .subscriptions
-                        .read()
-                        .await
-                        .iter()
-                        .filter(|s| s.uri == uri)
-                        .map(|s| s.abs_path.clone())
-                        .collect();
-                    for path in targets {
-                        sync_resource_to_file(
-                            &notif_state.upstream,
-                            &uri,
-                            Path::new(&path),
-                            &notif_state.log_path,
-                            &snap,
-                        )
-                        .await;
-                    }
-                }
-                McpNotification::LogMessage {
-                    level,
-                    logger,
-                    data,
-                } => {
-                    let prefix = logger.map(|l| format!("[{l}] ")).unwrap_or_default();
-                    let text = match data {
-                        Value::String(s) => format!("{prefix}{s}"),
-                        other => format!("{prefix}{other}"),
-                    };
-                    append_redacted_log(&notif_state.log_path, &level, &text, &snap);
-                }
-                McpNotification::ToolsListChanged => {
-                    append_redacted_log(
-                        &notif_state.log_path,
-                        "info",
-                        "Server notified tools/list_changed",
-                        &snap,
-                    );
-                }
-                McpNotification::ResourcesListChanged => {
-                    append_redacted_log(
-                        &notif_state.log_path,
-                        "info",
-                        "Server notified resources/list_changed",
-                        &snap,
-                    );
-                }
-                McpNotification::PromptsListChanged => {
-                    append_redacted_log(
-                        &notif_state.log_path,
-                        "info",
-                        "Server notified prompts/list_changed",
-                        &snap,
-                    );
-                }
-            }
-        }
-    });
-
+    let notif_task = spawn_notification_loop(notify_rx, state.clone(), proxy_notif_tx);
     if let Some(tx) = ready_tx {
         let _ = tx.send(());
     }
 
-    let mut ticker = tokio::time::interval(keepalive_interval);
-    ticker.tick().await;
-    let mut should_close_upstream = true;
-
-    loop {
-        tokio::select! {
-            accept_res = listener.accept() => {
-                match accept_res {
-                    Ok(stream) => {
-                        let st = state.clone();
-                        tokio::spawn(async move {
-                            handle_ipc_connection(stream, st).await;
-                        });
-                    }
-                    Err(e) => {
-                        let snap = snapshot_secrets(&secrets);
-                        append_redacted_log(&log_path, "error", &format!("IPC accept error: {e}"), &snap);
-                    }
-                }
-            }
-            _ = shutdown_rx.recv() => {
-                let snap = snapshot_secrets(&secrets);
-                append_redacted_log(&log_path, "info", "Bridge shutting down on IPC request", &snap);
-                break;
-            }
-            _ = tokio::signal::ctrl_c() => {
-                let snap = snapshot_secrets(&secrets);
-                append_redacted_log(&log_path, "info", "Bridge received interrupt signal", &snap);
-                break;
-            }
-            _ = ticker.tick() => {
-                let still_owner = store
-                    .load_sessions()
-                    .ok()
-                    .and_then(|reg| reg.sessions.get(&state.frame.session_name).cloned())
-                    .is_some_and(|rec| rec.instance_id == state.frame.instance_id);
-                if !still_owner {
-                    let snap = snapshot_secrets(&secrets);
-                    append_redacted_log(
-                        &log_path,
-                        "info",
-                        "Session superseded by newer Bridge instance; exiting without closing upstream",
-                        &snap,
-                    );
-                    should_close_upstream = false;
-                    break;
-                }
-                if let Err(err) = upstream.ping().await {
-                    let snap = snapshot_secrets(&secrets);
-                    append_redacted_log(
-                        &log_path,
-                        "warn",
-                        &format!("Keepalive ping failed: {}", err.message),
-                        &snap,
-                    );
-                } else {
-                    let _ = store.update_sessions(|reg| {
-                        if let Some(rec) = reg.sessions.get_mut(&state.frame.session_name)
-                            && rec.instance_id == state.frame.instance_id
-                        {
-                            rec.last_seen_at = Utc::now();
-                            rec.status = SessionStatus::Live;
-                        }
-                        Ok(())
-                    });
-                }
-            }
-        }
-    }
-
-    notif_task.abort();
-    if let Some(handle) = proxy_handle.take() {
-        handle.shutdown();
-    }
-    if should_close_upstream {
-        let _ = upstream.close().await;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::fs::remove_file(&ipc_endpoint);
-    }
+    let should_close_upstream =
+        run_bridge_event_loop(listener, state, shutdown_rx, keepalive_interval).await;
+    shutdown_bridge_resources(
+        notif_task,
+        proxy_handle,
+        &upstream,
+        should_close_upstream,
+        &ipc_endpoint,
+    )
+    .await;
     Ok(())
 }

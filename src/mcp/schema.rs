@@ -12,42 +12,40 @@ fn extract_input_schema(schema: &Value) -> &Value {
     schema
 }
 
-fn strictify_schema(schema: &Value) -> Value {
-    match schema {
-        Value::Object(map) => {
-            let mut out = Map::new();
-            let is_obj = map.get("type").and_then(|v| v.as_str()) == Some("object")
-                || map.contains_key("properties");
-            for (k, v) in map {
-                let transformed = match k.as_str() {
-                    "properties" => match v {
-                        Value::Object(props) => {
-                            let mut next_props = Map::new();
-                            for (pk, pv) in props {
-                                next_props.insert(pk.clone(), strictify_schema(pv));
-                            }
-                            Value::Object(next_props)
-                        }
-                        other => other.clone(),
-                    },
-                    "items" | "additionalProperties" => strictify_schema(v),
-                    "anyOf" | "oneOf" | "allOf" => match v {
-                        Value::Array(arr) => {
-                            Value::Array(arr.iter().map(strictify_schema).collect())
-                        }
-                        other => other.clone(),
-                    },
-                    _ => v.clone(),
-                };
-                out.insert(k.clone(), transformed);
-            }
-            if is_obj && !out.contains_key("additionalProperties") {
-                out.insert("additionalProperties".to_string(), Value::Bool(false));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
+fn strictify_schema_field(key: &str, value: &Value) -> Value {
+    match key {
+        "properties" => match value {
+            Value::Object(props) => Value::Object(
+                props
+                    .iter()
+                    .map(|(pk, pv)| (pk.clone(), strictify_schema(pv)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        },
+        "items" | "additionalProperties" => strictify_schema(value),
+        "anyOf" | "oneOf" | "allOf" => match value {
+            Value::Array(arr) => Value::Array(arr.iter().map(strictify_schema).collect()),
+            other => other.clone(),
+        },
+        _ => value.clone(),
     }
+}
+
+fn strictify_schema(schema: &Value) -> Value {
+    let Value::Object(map) = schema else {
+        return schema.clone();
+    };
+    let is_obj = map.get("type").and_then(|v| v.as_str()) == Some("object")
+        || map.contains_key("properties");
+    let mut out: Map<String, Value> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), strictify_schema_field(k, v)))
+        .collect();
+    if is_obj && !out.contains_key("additionalProperties") {
+        out.insert("additionalProperties".to_string(), Value::Bool(false));
+    }
+    Value::Object(out)
 }
 
 pub fn validate_tool_arguments(

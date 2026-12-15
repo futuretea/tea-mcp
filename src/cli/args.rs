@@ -128,6 +128,90 @@ pub fn validate_global_flags(cli: &Cli) -> Result<(), AppError> {
     Ok(())
 }
 
+fn parse_json_input_payload(
+    raw_input: &str,
+    stdin_text: Option<&str>,
+) -> Result<Map<String, Value>, AppError> {
+    let payload = if raw_input == "-" {
+        stdin_text
+            .ok_or_else(|| {
+                AppError::usage(
+                    "`--input -` requires JSON object input on stdin.",
+                    Some("Pipe a JSON object to stdin, e.g. `echo '{\"k\":\"v\"}' | tea-mcp tool call ... --input -`.".into()),
+                )
+            })?
+            .to_string()
+    } else if let Some(path) = raw_input.strip_prefix('@') {
+        std::fs::read_to_string(path).map_err(|e| {
+            AppError::usage(
+                format!("Failed to read `--input` file `{path}`: {e}"),
+                Some("Verify the file path exists and contains a valid JSON object.".into()),
+            )
+        })?
+    } else {
+        raw_input.to_string()
+    };
+
+    let val: Value = serde_json::from_str(&payload).map_err(|e| {
+        AppError::usage(
+            format!("Invalid JSON for `--input`: {e}"),
+            Some("Provide a valid JSON object, e.g. `{\"query\":\"mcp\"}`.".into()),
+        )
+    })?;
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err(AppError::usage(
+            "`--input` must be a JSON object.",
+            Some("Wrap arguments in `{ ... }`.".into()),
+        )),
+    }
+}
+
+fn parse_positional_tool_arg(
+    token: &str,
+    stdin_text: Option<&str>,
+) -> Result<(String, Value), AppError> {
+    if let Some((k, v)) = token.split_once(":=") {
+        if k.is_empty() {
+            return Err(AppError::usage(
+                format!("Empty argument key in `{token}`."),
+                Some("Use `key:=value` syntax, e.g. `query:=rust`.".into()),
+            ));
+        }
+        let val = if v == "-" {
+            let s = stdin_text.ok_or_else(|| {
+                AppError::usage(
+                    format!("`{k}:=-` requires input on stdin."),
+                    Some("Pipe content to stdin or provide an inline value.".into()),
+                )
+            })?;
+            Value::String(s.to_string())
+        } else {
+            serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_string()))
+        };
+        return Ok((k.to_string(), val));
+    }
+    if let Some((k, file_path)) = token.split_once("=@") {
+        if k.is_empty() || file_path.is_empty() {
+            return Err(AppError::usage(
+                format!("Invalid file argument `{token}`."),
+                Some("Use `key=@path/to/file`.".into()),
+            ));
+        }
+        let content = std::fs::read_to_string(file_path).map_err(|e| {
+            AppError::usage(
+                format!("Failed to read file `{file_path}` for key `{k}`: {e}"),
+                Some("Check that the file exists and is readable.".into()),
+            )
+        })?;
+        return Ok((k.to_string(), Value::String(content)));
+    }
+    Err(AppError::usage(
+        format!("Invalid argument `{token}`: expected `key:=value` or `key=@file`."),
+        Some("Example: `tea-mcp tool call -s demo search query:=rust limit:=5`.".into()),
+    ))
+}
+
 pub fn parse_tool_args(
     positional: &[String],
     input: Option<&str>,
@@ -139,85 +223,16 @@ pub fn parse_tool_args(
             Some("Pass either `key:=value` pairs OR `--input <json|@file|->`, not both.".into()),
         ));
     }
-
     if let Some(raw_input) = input {
-        let payload = if raw_input == "-" {
-            stdin_text.ok_or_else(|| {
-                AppError::usage(
-                    "`--input -` requires JSON object input on stdin.",
-                    Some("Pipe a JSON object to stdin, e.g. `echo '{\"k\":\"v\"}' | tea-mcp tool call ... --input -`.".into()),
-                )
-            })?
-            .to_string()
-        } else if let Some(path) = raw_input.strip_prefix('@') {
-            std::fs::read_to_string(path).map_err(|e| {
-                AppError::usage(
-                    format!("Failed to read `--input` file `{path}`: {e}"),
-                    Some("Verify the file path exists and contains a valid JSON object.".into()),
-                )
-            })?
-        } else {
-            raw_input.to_string()
-        };
-
-        let val: Value = serde_json::from_str(&payload).map_err(|e| {
-            AppError::usage(
-                format!("Invalid JSON for `--input`: {e}"),
-                Some("Provide a valid JSON object, e.g. `{\"query\":\"mcp\"}`.".into()),
-            )
-        })?;
-        let Value::Object(map) = val else {
-            return Err(AppError::usage(
-                "`--input` must be a JSON object.",
-                Some("Wrap arguments in `{ ... }`.".into()),
-            ));
-        };
-        return Ok(ToolArgsInput::JsonPayload(map));
+        return Ok(ToolArgsInput::JsonPayload(parse_json_input_payload(
+            raw_input, stdin_text,
+        )?));
     }
-
     let mut map = Map::new();
     for token in positional {
-        if let Some((k, v)) = token.split_once(":=") {
-            if k.is_empty() {
-                return Err(AppError::usage(
-                    format!("Empty argument key in `{token}`."),
-                    Some("Use `key:=value` syntax, e.g. `query:=rust`.".into()),
-                ));
-            }
-            let val = if v == "-" {
-                let s = stdin_text.ok_or_else(|| {
-                    AppError::usage(
-                        format!("`{k}:=-` requires input on stdin."),
-                        Some("Pipe content to stdin or provide an inline value.".into()),
-                    )
-                })?;
-                Value::String(s.to_string())
-            } else {
-                serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_string()))
-            };
-            map.insert(k.to_string(), val);
-        } else if let Some((k, file_path)) = token.split_once("=@") {
-            if k.is_empty() || file_path.is_empty() {
-                return Err(AppError::usage(
-                    format!("Invalid file argument `{token}`."),
-                    Some("Use `key=@path/to/file`.".into()),
-                ));
-            }
-            let content = std::fs::read_to_string(file_path).map_err(|e| {
-                AppError::usage(
-                    format!("Failed to read file `{file_path}` for key `{k}`: {e}"),
-                    Some("Check that the file exists and is readable.".into()),
-                )
-            })?;
-            map.insert(k.to_string(), Value::String(content));
-        } else {
-            return Err(AppError::usage(
-                format!("Invalid argument `{token}`: expected `key:=value` or `key=@file`."),
-                Some("Example: `tea-mcp tool call -s demo search query:=rust limit:=5`.".into()),
-            ));
-        }
+        let (k, v) = parse_positional_tool_arg(token, stdin_text)?;
+        map.insert(k, v);
     }
-
     Ok(ToolArgsInput::KeyValuePairs(map))
 }
 

@@ -138,6 +138,270 @@ async fn oauth_callback_handler(
     )
 }
 
+fn redact_with_client_secret(raw: String, client_secret: Option<&RedactedSecret>) -> String {
+    let secrets: Vec<&str> = client_secret.map(|s| vec![s.expose()]).unwrap_or_default();
+    redact_text(&raw, &secrets)
+}
+
+fn build_client_credentials_config(
+    args: &AuthLoginArgs,
+    client_id: &str,
+    server_url: &str,
+    scopes: &[String],
+    client_secret: Option<&RedactedSecret>,
+) -> Result<ClientCredentialsConfig, AppError> {
+    if let Some(key_path) = &args.client_key {
+        let pem = std::fs::read(key_path).map_err(|e| {
+            AppError::usage(
+                format!(
+                    "Failed to read `--client-key` `{}`: {e}",
+                    key_path.display()
+                ),
+                Some("Check the private key PEM file path.".into()),
+            )
+        })?;
+        let alg = parse_jwt_alg(&args.client_key_alg)?;
+        Ok(ClientCredentialsConfig::PrivateKeyJwt {
+            client_id: client_id.to_string(),
+            signing_key: pem,
+            signing_algorithm: alg,
+            token_endpoint_audience: None,
+            scopes: scopes.to_vec(),
+            resource: Some(server_url.to_string()),
+        })
+    } else {
+        let secret = client_secret.ok_or_else(|| {
+            AppError::usage(
+                "`--grant client-credentials` requires a credential (`--client-secret-stdin`, `TEA_MCP_CLIENT_SECRET`, or `--client-key`).",
+                Some("Pipe the secret via `--client-secret-stdin` or set `TEA_MCP_CLIENT_SECRET`.".into()),
+            )
+        })?;
+        Ok(ClientCredentialsConfig::ClientSecret {
+            client_id: client_id.to_string(),
+            client_secret: secret.expose().to_string(),
+            scopes: scopes.to_vec(),
+            resource: Some(server_url.to_string()),
+        })
+    }
+}
+
+async fn run_client_credentials_grant(
+    args: &AuthLoginArgs,
+    server_url: &str,
+    scopes: &[String],
+    client_secret: Option<&RedactedSecret>,
+    manager: &mut AuthorizationManager,
+    cred_store: &ProfileCredentialStore,
+) -> Result<(Option<String>, Option<chrono::DateTime<Utc>>, String), AppError> {
+    let client_id = args.client_id.clone().ok_or_else(|| {
+        AppError::usage(
+            "`--grant client-credentials` requires `--client-id` (or `TEA_MCP_CLIENT_ID`).",
+            Some(
+                "Pass `--client-id <id>` with `--client-secret-stdin` or `--client-key <path>`."
+                    .into(),
+            ),
+        )
+    })?;
+
+    if let Some(ep) = &args.token_endpoint {
+        let mut additional = HashMap::new();
+        additional.insert(
+            "grant_types_supported".into(),
+            serde_json::json!(["client_credentials"]),
+        );
+        let mut meta = AuthorizationMetadata::default();
+        meta.authorization_endpoint = ep.clone();
+        meta.token_endpoint = ep.clone();
+        meta.additional_fields = additional;
+        manager.set_metadata(meta);
+    } else {
+        let resolution = manager.resolve_metadata().await.map_err(|e| {
+            AppError::auth(
+                format!("Failed to discover OAuth metadata for `{server_url}`: {e}"),
+                Some(
+                    "Pass `--token-endpoint <url>` if the server does not publish discovery metadata."
+                        .into(),
+                ),
+            )
+        })?;
+        manager.set_metadata(resolution.metadata);
+    }
+
+    let cc_config =
+        build_client_credentials_config(args, &client_id, server_url, scopes, client_secret)?;
+    manager
+        .configure_client_credentials(&cc_config)
+        .map_err(|e| {
+            AppError::auth(format!("Failed to configure client-credentials: {e}"), None)
+        })?;
+    let token = manager
+        .exchange_client_credentials(&cc_config)
+        .await
+        .map_err(|e| {
+            let safe = redact_with_client_secret(format!("{e}"), client_secret);
+            AppError::auth(
+                format!("OAuth client-credentials token exchange failed: {safe}"),
+                Some(
+                    "Verify `--client-id`, secret/key, `--scope`, and server token endpoint."
+                        .into(),
+                ),
+            )
+        })?;
+    let exp = extract_expires_at(&token);
+    let received_at = Utc::now().timestamp().max(0) as u64;
+    let stored = StoredCredentials::new(client_id, Some(token), scopes.to_vec(), Some(received_at));
+    cred_store
+        .save(stored)
+        .await
+        .map_err(|e| AppError::auth(format!("Failed to store credentials: {e}"), None))?;
+    Ok((None, exp, "client-credentials".to_string()))
+}
+
+async fn bind_oauth_callback_listener(
+    args: &AuthLoginArgs,
+) -> Result<(tokio::net::TcpListener, String), AppError> {
+    if !is_loopback_host(&args.callback_host) {
+        return Err(AppError::usage(
+            format!(
+                "`--callback-host {}` must be a loopback address (127.0.0.1, ::1, or localhost).",
+                args.callback_host
+            ),
+            Some("Use `--callback-host 127.0.0.1` (default) per RFC 8252 §7.3.".into()),
+        ));
+    }
+    let port = args.callback_port.unwrap_or(0);
+    let listener = tokio::net::TcpListener::bind((args.callback_host.as_str(), port))
+        .await
+        .map_err(|e| {
+            AppError::network(
+                "callback_bind",
+                format!("Failed to bind OAuth callback listener: {e}"),
+                false,
+                Some("Try a different `--callback-port`.".into()),
+            )
+        })?;
+    let bound_port = listener
+        .local_addr()
+        .map_err(|e| AppError::server(format!("local_addr failed: {e}"), None))?
+        .port();
+    let redirect_uri = format!("http://{}:{bound_port}/callback", args.callback_host);
+    Ok((listener, redirect_uri))
+}
+
+async fn await_oauth_callback(
+    listener: tokio::net::TcpListener,
+) -> Result<CallbackQuery, AppError> {
+    let (tx, rx) = oneshot::channel();
+    let state: CallbackSender = Arc::new(Mutex::new(Some(tx)));
+    let router = Router::new()
+        .route("/callback", get(oauth_callback_handler))
+        .with_state(state);
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let cb = tokio::select! {
+        res = rx => res.map_err(|_| AppError::cancelled("OAuth callback channel closed."))?,
+        _ = tokio::signal::ctrl_c() => {
+            server_handle.abort();
+            return Err(AppError::cancelled("OAuth login cancelled by user."));
+        }
+    };
+    server_handle.abort();
+    Ok(cb)
+}
+
+async fn run_authorization_code_grant(
+    args: &AuthLoginArgs,
+    server_url: &str,
+    scopes: &[String],
+    client_secret: Option<&RedactedSecret>,
+    mut manager: AuthorizationManager,
+) -> Result<(Option<String>, Option<chrono::DateTime<Utc>>, String), AppError> {
+    let resolution = manager.resolve_metadata().await.map_err(|e| {
+        AppError::auth(
+            format!("Failed to discover OAuth metadata for `{server_url}`: {e}"),
+            Some("Verify the server supports OAuth 2.1 discovery.".into()),
+        )
+    })?;
+    let discovered_issuer = resolution.metadata.issuer.clone();
+    manager.set_metadata(resolution.metadata);
+
+    let (listener, redirect_uri) = bind_oauth_callback_listener(args).await?;
+    let mut req = AuthorizationRequest::new(&redirect_uri).with_client_name(&args.client_name);
+    req = if !scopes.is_empty() {
+        req.with_scopes(scopes.to_vec())
+    } else {
+        req.with_initial_scope_selection()
+    };
+    if let Some(cid) = &args.client_id {
+        req = req.with_preregistered_client(cid);
+    }
+    if let Some(sec) = client_secret {
+        req = req.with_client_secret(sec.expose());
+    }
+    if let Some(cimd) = &args.client_metadata_url {
+        req = req.with_client_metadata_url(cimd);
+    }
+
+    let session = AuthorizationSession::new(manager, req)
+        .await
+        .map_err(|(_, e)| {
+            let safe = redact_with_client_secret(format!("{e}"), client_secret);
+            AppError::auth(
+                format!("Failed to start OAuth authorization session: {safe}"),
+                None,
+            )
+        })?;
+    let auth_url = session.get_authorization_url().to_string();
+    let allow_loopback_http = Url::parse(server_url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false);
+    validate_authorization_url(&auth_url, allow_loopback_http)?;
+    eprintln!("Open the following URL to authorize tea-mcp:\n  {auth_url}");
+    let _ = open::that(&auth_url);
+
+    let cb = await_oauth_callback(listener).await?;
+    if let Some(err_code) = cb.error {
+        let desc = cb.error_description.unwrap_or_default();
+        return Err(AppError::auth(
+            format!("Authorization server returned `{err_code}`: {desc}"),
+            Some("Retry `tea-mcp auth login` and approve the requested scopes.".into()),
+        ));
+    }
+    let code = cb
+        .code
+        .ok_or_else(|| AppError::auth("OAuth callback missing `code` parameter.", None))?;
+    let csrf = cb
+        .state
+        .ok_or_else(|| AppError::auth("OAuth callback missing `state` parameter.", None))?;
+    let token = session
+        .handle_callback_with_issuer(&code, &csrf, cb.iss.as_deref())
+        .await
+        .map_err(|e| {
+            let safe = redact_with_client_secret(format!("{e}"), client_secret);
+            AppError::auth(format!("OAuth callback exchange failed: {safe}"), None)
+        })?;
+    Ok((
+        discovered_issuer,
+        extract_expires_at(&token),
+        "authorization-code".to_string(),
+    ))
+}
+
+async fn probe_credential_backend(
+    backend: &Arc<dyn CredentialBackend>,
+    profile_key: &str,
+) -> Result<(), AppError> {
+    // Fail fast on unavailable credential backend BEFORE performing network auth (G-CRED-NO-SILENT-DOWNGRADE).
+    let probe_backend = Arc::clone(backend);
+    let probe_slot = crate::storage::credentials::auth_slot(profile_key);
+    tokio::task::spawn_blocking(move || probe_backend.get_secret(&probe_slot))
+        .await
+        .map_err(|e| AppError::server(format!("join error: {e}"), None))??;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_auth_login(
     args: &AuthLoginArgs,
@@ -158,15 +422,7 @@ pub async fn run_auth_login(
 
     let server_url = normalize_server_url(&args.server)?;
     let profile_key = canonical_profile_key(&server_url, &args.profile)?;
-
-    // Fail fast on unavailable credential backend BEFORE performing network auth (G-CRED-NO-SILENT-DOWNGRADE).
-    {
-        let probe_backend = Arc::clone(&backend);
-        let probe_slot = crate::storage::credentials::auth_slot(&profile_key);
-        tokio::task::spawn_blocking(move || probe_backend.get_secret(&probe_slot))
-            .await
-            .map_err(|e| AppError::server(format!("join error: {e}"), None))??;
-    }
+    probe_credential_backend(&backend, &profile_key).await?;
 
     let scopes: Vec<String> = args
         .scope
@@ -184,217 +440,25 @@ pub async fn run_auth_login(
 
     let (issuer, expires_at, grant_label) = match args.grant {
         AuthGrant::ClientCredentials => {
-            let client_id = args.client_id.clone().ok_or_else(|| {
-                AppError::usage(
-                    "`--grant client-credentials` requires `--client-id` (or `TEA_MCP_CLIENT_ID`).",
-                    Some("Pass `--client-id <id>` with `--client-secret-stdin` or `--client-key <path>`.".into()),
-                )
-            })?;
-
-            if let Some(ep) = &args.token_endpoint {
-                let mut additional = HashMap::new();
-                additional.insert(
-                    "grant_types_supported".into(),
-                    serde_json::json!(["client_credentials"]),
-                );
-                let mut meta = AuthorizationMetadata::default();
-                meta.authorization_endpoint = ep.clone();
-                meta.token_endpoint = ep.clone();
-                meta.additional_fields = additional;
-                manager.set_metadata(meta);
-            } else {
-                let resolution = manager.resolve_metadata().await.map_err(|e| {
-                    AppError::auth(
-                        format!("Failed to discover OAuth metadata for `{server_url}`: {e}"),
-                        Some("Pass `--token-endpoint <url>` if the server does not publish discovery metadata.".into()),
-                    )
-                })?;
-                manager.set_metadata(resolution.metadata);
-            }
-
-            let cc_config = if let Some(key_path) = &args.client_key {
-                let pem = std::fs::read(key_path).map_err(|e| {
-                    AppError::usage(
-                        format!(
-                            "Failed to read `--client-key` `{}`: {e}",
-                            key_path.display()
-                        ),
-                        Some("Check the private key PEM file path.".into()),
-                    )
-                })?;
-                let alg = parse_jwt_alg(&args.client_key_alg)?;
-                ClientCredentialsConfig::PrivateKeyJwt {
-                    client_id: client_id.clone(),
-                    signing_key: pem,
-                    signing_algorithm: alg,
-                    token_endpoint_audience: None,
-                    scopes: scopes.clone(),
-                    resource: Some(server_url.clone()),
-                }
-            } else {
-                let secret = client_secret.as_ref().ok_or_else(|| {
-                    AppError::usage(
-                        "`--grant client-credentials` requires a credential (`--client-secret-stdin`, `TEA_MCP_CLIENT_SECRET`, or `--client-key`).",
-                        Some("Pipe the secret via `--client-secret-stdin` or set `TEA_MCP_CLIENT_SECRET`.".into()),
-                    )
-                })?;
-                ClientCredentialsConfig::ClientSecret {
-                    client_id: client_id.clone(),
-                    client_secret: secret.expose().to_string(),
-                    scopes: scopes.clone(),
-                    resource: Some(server_url.clone()),
-                }
-            };
-
-            manager
-                .configure_client_credentials(&cc_config)
-                .map_err(|e| {
-                    AppError::auth(format!("Failed to configure client-credentials: {e}"), None)
-                })?;
-            let token = manager
-                .exchange_client_credentials(&cc_config)
-                .await
-                .map_err(|e| {
-                    let secrets: Vec<&str> = client_secret
-                        .as_ref()
-                        .map(|s| vec![s.expose()])
-                        .unwrap_or_default();
-                    let safe = redact_text(&format!("{e}"), &secrets);
-                    AppError::auth(
-                        format!("OAuth client-credentials token exchange failed: {safe}"),
-                        Some("Verify `--client-id`, secret/key, `--scope`, and server token endpoint.".into()),
-                    )
-                })?;
-            let exp = extract_expires_at(&token);
-            let received_at = Utc::now().timestamp().max(0) as u64;
-            let stored =
-                StoredCredentials::new(client_id, Some(token), scopes.clone(), Some(received_at));
-            cred_store
-                .save(stored)
-                .await
-                .map_err(|e| AppError::auth(format!("Failed to store credentials: {e}"), None))?;
-            (None, exp, "client-credentials".to_string())
+            run_client_credentials_grant(
+                args,
+                &server_url,
+                &scopes,
+                client_secret.as_ref(),
+                &mut manager,
+                &cred_store,
+            )
+            .await?
         }
         AuthGrant::AuthorizationCode => {
-            let resolution = manager.resolve_metadata().await.map_err(|e| {
-                AppError::auth(
-                    format!("Failed to discover OAuth metadata for `{server_url}`: {e}"),
-                    Some("Verify the server supports OAuth 2.1 discovery.".into()),
-                )
-            })?;
-            let discovered_issuer = resolution.metadata.issuer.clone();
-            manager.set_metadata(resolution.metadata);
-
-            if !is_loopback_host(&args.callback_host) {
-                return Err(AppError::usage(
-                    format!(
-                        "`--callback-host {}` must be a loopback address (127.0.0.1, ::1, or localhost).",
-                        args.callback_host
-                    ),
-                    Some("Use `--callback-host 127.0.0.1` (default) per RFC 8252 §7.3.".into()),
-                ));
-            }
-            let port = args.callback_port.unwrap_or(0);
-            let listener = tokio::net::TcpListener::bind((args.callback_host.as_str(), port))
-                .await
-                .map_err(|e| {
-                    AppError::network(
-                        "callback_bind",
-                        format!("Failed to bind OAuth callback listener: {e}"),
-                        false,
-                        Some("Try a different `--callback-port`.".into()),
-                    )
-                })?;
-            let bound_port = listener
-                .local_addr()
-                .map_err(|e| AppError::server(format!("local_addr failed: {e}"), None))?
-                .port();
-            let redirect_uri = format!("http://{}:{bound_port}/callback", args.callback_host);
-
-            let mut req =
-                AuthorizationRequest::new(&redirect_uri).with_client_name(&args.client_name);
-            if !scopes.is_empty() {
-                req = req.with_scopes(scopes.clone());
-            } else {
-                req = req.with_initial_scope_selection();
-            }
-            if let Some(cid) = &args.client_id {
-                req = req.with_preregistered_client(cid);
-            }
-            if let Some(sec) = &client_secret {
-                req = req.with_client_secret(sec.expose());
-            }
-            if let Some(cimd) = &args.client_metadata_url {
-                req = req.with_client_metadata_url(cimd);
-            }
-
-            let session = AuthorizationSession::new(manager, req)
-                .await
-                .map_err(|(_, e)| {
-                    let secrets: Vec<&str> = client_secret
-                        .as_ref()
-                        .map(|s| vec![s.expose()])
-                        .unwrap_or_default();
-                    let safe = redact_text(&format!("{e}"), &secrets);
-                    AppError::auth(
-                        format!("Failed to start OAuth authorization session: {safe}"),
-                        None,
-                    )
-                })?;
-            let auth_url = session.get_authorization_url().to_string();
-            let allow_loopback_http = Url::parse(&server_url)
-                .ok()
-                .and_then(|u| u.host_str().map(is_loopback_host))
-                .unwrap_or(false);
-            validate_authorization_url(&auth_url, allow_loopback_http)?;
-            eprintln!("Open the following URL to authorize tea-mcp:\n  {auth_url}");
-            let _ = open::that(&auth_url);
-
-            let (tx, rx) = oneshot::channel();
-            let state: CallbackSender = Arc::new(Mutex::new(Some(tx)));
-            let router = Router::new()
-                .route("/callback", get(oauth_callback_handler))
-                .with_state(state);
-            let server_handle = tokio::spawn(async move {
-                let _ = axum::serve(listener, router).await;
-            });
-
-            let cb = tokio::select! {
-                res = rx => res.map_err(|_| AppError::cancelled("OAuth callback channel closed."))?,
-                _ = tokio::signal::ctrl_c() => {
-                    server_handle.abort();
-                    return Err(AppError::cancelled("OAuth login cancelled by user."));
-                }
-            };
-            server_handle.abort();
-
-            if let Some(err_code) = cb.error {
-                let desc = cb.error_description.unwrap_or_default();
-                return Err(AppError::auth(
-                    format!("Authorization server returned `{err_code}`: {desc}"),
-                    Some("Retry `tea-mcp auth login` and approve the requested scopes.".into()),
-                ));
-            }
-            let code = cb
-                .code
-                .ok_or_else(|| AppError::auth("OAuth callback missing `code` parameter.", None))?;
-            let csrf = cb
-                .state
-                .ok_or_else(|| AppError::auth("OAuth callback missing `state` parameter.", None))?;
-
-            let token = session
-                .handle_callback_with_issuer(&code, &csrf, cb.iss.as_deref())
-                .await
-                .map_err(|e| {
-                    let secrets: Vec<&str> = client_secret
-                        .as_ref()
-                        .map(|s| vec![s.expose()])
-                        .unwrap_or_default();
-                    let safe = redact_text(&format!("{e}"), &secrets);
-                    AppError::auth(format!("OAuth callback exchange failed: {safe}"), None)
-                })?;
-            let exp = extract_expires_at(&token);
-            (discovered_issuer, exp, "authorization-code".to_string())
+            run_authorization_code_grant(
+                args,
+                &server_url,
+                &scopes,
+                client_secret.as_ref(),
+                manager,
+            )
+            .await?
         }
     };
 
@@ -409,13 +473,11 @@ pub async fn run_auth_login(
         store_backend: backend.backend_name().to_string(),
         updated_at: Utc::now(),
     };
-
     let meta_clone = meta.clone();
     sessions.update_profiles(|reg| {
         reg.profiles.insert(profile_key, meta_clone);
         Ok(())
     })?;
-
     Ok(meta)
 }
 

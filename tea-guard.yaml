@@ -1,0 +1,76 @@
+version: 1
+extends_defaults: true
+
+size:
+  exclude_tests: true
+
+docs:
+  paths:
+    - "README.md"
+
+structure:
+  paths: ["src/**"]
+  forbid_dir_names: ["utils", "common", "misc", "helpers", "shared"]
+  max_files_per_dir: 15
+  max_depth: 4
+
+graph:
+  no_cycles:
+    - name: src-no-cycles
+      paths: ["src/**"]
+      granularity: file
+  layer_stacks:
+    - name: core-architecture
+      scope: "src/**"
+      exclude:
+        - "src/main.rs"
+        - "src/lib.rs"
+      layers:
+        - name: foundation
+          paths:
+            - "src/error.rs"
+            - "src/output.rs"
+            - "src/paths/**"
+            - "src/cli/**"
+        - name: storage
+          paths:
+            - "src/storage/**"
+            - "src/config.rs"
+        - name: protocol
+          paths:
+            - "src/mcp/**"
+            - "src/auth/**"
+            - "src/proxy/**"
+        - name: bridge
+          paths:
+            - "src/bridge/**"
+        - name: commands
+          paths:
+            - "src/commands/**"
+
+primitives:
+  - name: private-dirs
+    entry: "src/paths/**"
+    exclude: ["tests/**"]
+    forbid_pattern: '\bcreate_dir_all\s*\('
+    why: "Directories must be created through src/paths helpers (create_private_dir / ensure_dir_exists) to preserve 0700/Windows ACL guarantees."
+  - name: keyring-access
+    entry: "src/storage/credentials.rs"
+    forbid_imports:
+      - "keyring"
+    why: "All OS keychain operations must go through CredentialBackend in src/storage/credentials.rs."
+
+pattern:
+  rules:
+    - id: safety/no-unsafe
+      paths: ["src/**"]
+      regex: '\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b|\()'
+      message: "unsafe blocks are forbidden in src/"
+      why: "tea-mcp enforces zero unsafe code in src/."
+      hint: "Use safe standard library or vetted crate APIs instead of unsafe blocks."
+    - id: safety/no-plaintext-credential-store
+      paths: ["src/**"]
+      regex: 'insecure[-_]file'
+      message: "plaintext credential fallback store is forbidden (hard red line H1)"
+      why: "Hard red line H1 forbids plaintext credential fallback stores."
+      hint: "Use OS Keychain or explicit Argon2id + ChaCha20-Poly1305 encrypted-file store."

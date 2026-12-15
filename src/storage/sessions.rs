@@ -148,7 +148,7 @@ impl SessionStore {
 /// Hold this lock for the entire lifetime of a Bridge daemon; OS releases it automatically on crash.
 pub fn acquire_bridge_liveness_lock(lock_path: &Path) -> Result<File, AppError> {
     if let Some(parent) = lock_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
+        crate::paths::create_private_dir(parent).map_err(|e| {
             AppError::server(format!("Failed to create bridge lock dir: {e}"), None)
         })?;
     }
