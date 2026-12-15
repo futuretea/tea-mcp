@@ -1,0 +1,56 @@
+# Architecture & Primitive Contract
+
+This file defines the current normative architecture boundaries, security primitives, and system invariants of `tea-mcp`. Update it in the same change whenever module boundaries, single-entry primitives, or invariants change.
+
+## Module Boundaries & Dependency Direction
+
+`tea-mcp` enforces a strict 5-layer unidirectional architecture (mechanically verified by `tea-guard.yaml` `graph.layer_stacks: core-architecture` and file-level `graph.no_cycles`). Upward imports and file-level cycles are forbidden.
+
+```mermaid
+flowchart TD
+    commands["commands (src/commands/**)<br/>CLI subcommand handlers &amp; output formatting"]
+    bridge["bridge (src/bridge/**)<br/>Detached daemon, IPC protocol, client auto-respawn"]
+    protocol["protocol (src/mcp/**, src/auth/**, src/proxy/**)<br/>rmcp client, OAuth 2.1, local credential-isolated proxy"]
+    storage["storage (src/storage/**, src/config.rs)<br/>Atomic state/session files, encrypted vault, config loader"]
+    foundation["foundation (src/error.rs, src/output.rs, src/paths/**, src/cli/**)<br/>Exit codes, redaction, private paths/ACLs, CLI args &amp; PromptGate"]
+
+    commands --> bridge
+    commands --> protocol
+    commands --> storage
+    commands --> foundation
+    bridge --> protocol
+    bridge --> storage
+    bridge --> foundation
+    protocol --> storage
+    protocol --> foundation
+    storage --> foundation
+```
+
+- Entrypoints `src/main.rs` and `src/lib.rs` wire top-level modules only and contain no business logic.
+- `src/bridge/state.rs` holds shared bridge runtime state (`BridgeState`, secret snapshots, notification loop) so `daemon.rs` and `dispatch.rs` stay acyclic.
+
+## Existing Primitives & Single Gates
+
+All code in `src/` must route through these single-entry primitives rather than calling underlying OS, storage, or protocol APIs directly.
+
+| Primitive | Single Entry Path | Invariant Enforced | Forbidden Bypass / Automated Guard |
+| --- | --- | --- | --- |
+| `private-dirs` | `src/paths/mod.rs` (`create_private_dir`, `ensure_dir_exists`), `src/paths/windows.rs` | State, bridge, log, and lock dirs enforce Unix `0o700` + UID + anti-symlink checks and Windows anti-junction (`FILE_ATTRIBUTE_REPARSE_POINT`) + `System32\icacls.exe /save /L` DACL verification. | Direct `std::fs::create_dir_all` anywhere outside `src/paths/**` (`tea-guard.yaml`: `primitives: private-dirs`). |
+| `keyring-access` | `src/storage/credentials.rs` (`CredentialBackend`, `build_credential_backend`) | OS Keychain default with fail-closed exit `4` when unavailable; explicit `encrypted-file` uses Argon2id + ChaCha20-Poly1305 with vault header check (`version == 1 && kdf == "argon2id"`). Zero silent plaintext fallback (H1). | Direct `keyring` imports outside `src/storage/credentials.rs` (`primitives: keyring-access`); any `insecure[-_]file` store (`pattern: safety/no-plaintext-credential-store`). |
+| `atomic-state-write` | `src/storage/mod.rs` (`acquire_exclusive_lock`, `atomic_write_bytes`) | Cross-platform `File::lock()` serialization and same-directory temp + `sync_all` + atomic `persist`; when `restricted = true`, enforces pre-write Unix `0o600` or Windows `System32\icacls.exe` owner-only ACLs. | Ad-hoc non-atomic writes or unlocked mutations to `sessions.json`, `profiles.json`, or `credentials.enc`. |
+| `prompt-gate` | `src/cli/args.rs` (`PromptGate::allow_interactive`) | Single TTY / `--no-prompt` / `CI` confirmation gate governing interactive OAuth login, `clean`, and `session close --all`. | Direct `is_terminal()` or `CI` env checks scattered in command handlers for interactive prompts/confirmations. |
+| `secret-redaction` | `src/error.rs` (`RedactedSecret`, `redact_text`), `src/mcp/connect.rs` (`push_secret_variants`) | Redacts known secrets, OAuth tokens, and `Authorization`/`Bearer` headers across CLI stderr, bridge JSONL logs, child stderr, OAuth errors, and proxy responses. | Printing raw secret values, formatting secret structs with plaintext `Debug`/`Display`, or bypassing the shared `Arc<RwLock<Vec<String>>>` sink. |
+| `subprocess-env-scrub` | `src/paths/mod.rs` (`SENSITIVE_TEA_MCP_ENV_VARS`) | Strips `TEA_MCP_STORE_PASSPHRASE`, `TEA_MCP_STORE_KEY_FILE`, `TEA_MCP_PROXY_BEARER_TOKEN`, and `TEA_MCP_CLIENT_SECRET` before spawning detached `__bridge` (`src/bridge/client.rs`) and `stdio` MCP children (`src/mcp/connect.rs`). | Spawning child processes without `.env_remove` for `SENSITIVE_TEA_MCP_ENV_VARS`. |
+| `oauth-url-and-ssrf` | `src/auth/mod.rs` (`validate_authorization_url`, `new_auth_manager`, `is_loopback_host`, `bind_oauth_callback_listener`) | Allows only `https://` (or loopback `http://` for local servers) before `open::that()`; preserves `rmcp` private-address SSRF protection for public servers; restricts `--callback-host` to loopback. | Calling `open::that` on unvalidated URLs or `AuthorizationManager::new_allowing_private_addresses` unconditionally. |
+| `proxy-isolation` | `src/proxy/server.rs` (`start_proxy_server`, `redact_payload`) | Defaults to `127.0.0.1`, requires non-blank bearer token (constant-time SHA-256) for non-loopback binds, isolates upstream credentials, and fails closed on recursive payload redaction while preserving `"type"`/`"role"` discriminators. | Forwarding upstream headers/tokens to proxy clients, accepting whitespace-only proxy tokens, or `.unwrap_or(unredacted)` fallback on redaction failure. |
+| `untrusted-cwd-config` | `src/config.rs` (`discover_config_files`, `load_connect_targets`) | Blocks `${VAR}` expansion and `-H` headers in auto-discovered CWD config files (e.g., `.mcp.json`) unless explicitly trusted; skips `stdio` entries in bulk config imports unless `--stdio` is passed. | Expanding env vars from untrusted CWD configs or launching bulk `stdio` servers without `--stdio`. |
+| `zero-unsafe` | All of `src/` | Zero `unsafe` code in production source (including Rust 2024 `unsafe extern` and `#[unsafe(...)]`). | Any `unsafe` syntax in `src/**` (`tea-guard.yaml`: `pattern: safety/no-unsafe`). |
+
+## Key System Invariants
+
+- **Non-idempotent calls never replay**: `tool call` always sends `idempotent = false` (`src/commands/mcp_ops.rs`) and HTTP transport disables `reinit_on_expired_session` (`src/mcp/connect.rs`); disconnect or timeout returns exit `3` with `retryable: false`.
+- **Pure stdout / structured stderr**: In `--json` mode, stdout emits only projected JSON data (never warnings, prompts, or banners) and stays empty on `AppError` failures; errors render exclusively to stderr (`src/output.rs`, `src/error.rs`). Only two non-zero exits intentionally emit structured JSON to stdout: `tool call --json` with remote `isError: true` (exit `2`) and zero-match `grep --json` (`[]`, exit `5`).
+- **Stdin-only bridge secret handoff**: Detached `__bridge` receives headers, stdio env, credential store choice, and proxy token strictly over its `stdin` `BridgeBootstrapFrame` (`src/bridge/client.rs`, `src/bridge/daemon.rs`), never via `argv` or env vars.
+- **OAuth concurrent refresh CAS safety**: Per-profile file locks serialize token refresh and `on_refresh_token_rejected` deletes stored tokens only if the stored refresh token still matches the rejected one (`src/auth/store.rs`).
+- **Stale bridge self-exit**: If a session is superseded by a newer `instance_id` in `sessions.json`, the older bridge exits on its keepalive tick without closing the remote MCP session (`src/bridge/daemon.rs`).
+- **Fail-closed IPC & startup ordering**: `--proxy` binds before `sessions.json` records `SessionStatus::Live`, and Unix sockets / Windows Named Pipes enforce owner-only permissions (`0o600` / protected SDDL) before accepting IPC traffic (`src/bridge/daemon.rs`).
