@@ -10,12 +10,19 @@ Cross-platform Rust CLI client for the Model Context Protocol (MCP), built on th
 - **Zero Silent Plaintext Credential Fallback**: Uses OS Keychain (macOS Keychain / Windows Credential Manager / Linux Secret Service) by default and refuses to fall back to plaintext on headless machines. Headless environments opt in explicitly via `--credential-store encrypted-file` (`Argon2id` + `ChaCha20-Poly1305`).
 - **Credential-Isolated Local Sandbox (`--proxy`)**: Exposes a local Streamable HTTP MCP proxy without leaking upstream OAuth tokens or `-H` headers. Non-loopback binds require a local bearer token.
 
+## Installation
+
+```bash
+# Install from GitHub (requires Rust 1.89+)
+cargo install --git https://github.com/futuretea/tea-mcp
+
+# Or build from source
+cargo build --release
+```
+
 ## Quick Start
 
 ```bash
-# Build
-cargo build --release
-
 # Print concise AI agent guide
 tea-mcp help --skill
 
@@ -62,3 +69,11 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for vulnerability reporting and security design guarantees.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

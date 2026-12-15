@@ -94,7 +94,7 @@ async fn main() {
     let home = TempDir::new().unwrap();
     let cfg_dir = TempDir::new().unwrap();
     let cfg_path = cfg_dir.path().join("stdio.json");
-    let secret = "stdio-secret-env-xyz-999";
+    let secret = "example-mock-env-value";
     let cfg = json!({
         "mcpServers": {
             "local-echo": {

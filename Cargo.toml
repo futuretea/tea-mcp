@@ -5,6 +5,11 @@ edition = "2024"
 rust-version = "1.89"
 description = "Universal cross-platform MCP CLI client for AI agents and developers."
 license = "Apache-2.0"
+repository = "https://github.com/futuretea/tea-mcp"
+homepage = "https://github.com/futuretea/tea-mcp"
+readme = "README.md"
+keywords = ["mcp", "cli", "ai", "agent", "rmcp"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "tea-mcp"
