@@ -165,7 +165,7 @@ fn build_client_credentials_config(
             client_id: client_id.to_string(),
             signing_key: pem,
             signing_algorithm: alg,
-            token_endpoint_audience: None,
+            token_endpoint_audience: args.token_endpoint.clone(),
             scopes: scopes.to_vec(),
             resource: Some(server_url.to_string()),
         })
@@ -315,19 +315,28 @@ async fn run_authorization_code_grant(
     server_url: &str,
     scopes: &[String],
     client_secret: Option<&RedactedSecret>,
-    mut manager: AuthorizationManager,
+    manager: AuthorizationManager,
 ) -> Result<(Option<String>, Option<chrono::DateTime<Utc>>, String), AppError> {
-    let resolution = manager.resolve_metadata().await.map_err(|e| {
-        AppError::auth(
-            format!("Failed to discover OAuth metadata for `{server_url}`: {e}"),
-            Some("Verify the server supports OAuth 2.1 discovery.".into()),
-        )
-    })?;
-    let discovered_issuer = resolution.metadata.issuer.clone();
-    manager.set_metadata(resolution.metadata);
+    run_authorization_code_grant_with_opener(
+        args,
+        server_url,
+        scopes,
+        client_secret,
+        manager,
+        |url| {
+            let _ = open::that(url);
+        },
+    )
+    .await
+}
 
-    let (listener, redirect_uri) = bind_oauth_callback_listener(args).await?;
-    let mut req = AuthorizationRequest::new(&redirect_uri).with_client_name(&args.client_name);
+fn build_authorization_request(
+    args: &AuthLoginArgs,
+    redirect_uri: &str,
+    scopes: &[String],
+    client_secret: Option<&RedactedSecret>,
+) -> AuthorizationRequest {
+    let mut req = AuthorizationRequest::new(redirect_uri).with_client_name(&args.client_name);
     req = if !scopes.is_empty() {
         req.with_scopes(scopes.to_vec())
     } else {
@@ -342,6 +351,31 @@ async fn run_authorization_code_grant(
     if let Some(cimd) = &args.client_metadata_url {
         req = req.with_client_metadata_url(cimd);
     }
+    req
+}
+
+async fn run_authorization_code_grant_with_opener<F>(
+    args: &AuthLoginArgs,
+    server_url: &str,
+    scopes: &[String],
+    client_secret: Option<&RedactedSecret>,
+    mut manager: AuthorizationManager,
+    open_browser: F,
+) -> Result<(Option<String>, Option<chrono::DateTime<Utc>>, String), AppError>
+where
+    F: FnOnce(&str),
+{
+    let resolution = manager.resolve_metadata().await.map_err(|e| {
+        AppError::auth(
+            format!("Failed to discover OAuth metadata for `{server_url}`: {e}"),
+            Some("Verify the server supports OAuth 2.1 discovery.".into()),
+        )
+    })?;
+    let discovered_issuer = resolution.metadata.issuer.clone();
+    manager.set_metadata(resolution.metadata);
+
+    let (listener, redirect_uri) = bind_oauth_callback_listener(args).await?;
+    let req = build_authorization_request(args, &redirect_uri, scopes, client_secret);
 
     let session = AuthorizationSession::new(manager, req)
         .await
@@ -359,7 +393,7 @@ async fn run_authorization_code_grant(
         .unwrap_or(false);
     validate_authorization_url(&auth_url, allow_loopback_http)?;
     eprintln!("Open the following URL to authorize tea-mcp:\n  {auth_url}");
-    let _ = open::that(&auth_url);
+    open_browser(&auth_url);
 
     let cb = await_oauth_callback(listener).await?;
     if let Some(err_code) = cb.error {

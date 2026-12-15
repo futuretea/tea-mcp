@@ -204,3 +204,472 @@ async fn runtime_auth_manager_blocks_private_rfc1918_metadata_for_public_server(
     );
     srv.abort();
 }
+
+#[tokio::test]
+async fn authorization_code_pkce_dcr_callback_persists_encrypted_token_and_loads_runtime_manager() {
+    use axum::http::StatusCode;
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let expected_challenge: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let expected_challenge_tok = Arc::clone(&expected_challenge);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let issuer = base_url.clone();
+
+    let meta_base = base_url.clone();
+    let app = Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || {
+                let b = meta_base.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "issuer": b,
+                        "authorization_endpoint": format!("{b}/authorize"),
+                        "token_endpoint": format!("{b}/token"),
+                        "registration_endpoint": format!("{b}/register"),
+                        "response_types_supported": ["code"],
+                        "grant_types_supported": ["authorization_code", "refresh_token"],
+                        "code_challenge_methods_supported": ["S256"],
+                        "authorization_response_iss_parameter_supported": true
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/register",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "client_id": "dcr-client-42",
+                        "redirect_uris": body["redirect_uris"],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "none"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/token",
+            post(move |body: String| {
+                let expected = Arc::clone(&expected_challenge_tok);
+                async move {
+                    let form: HashMap<String, String> =
+                        url::form_urlencoded::parse(body.as_bytes())
+                            .into_owned()
+                            .collect();
+                    assert_eq!(
+                        form.get("grant_type").map(String::as_str),
+                        Some("authorization_code")
+                    );
+                    assert_eq!(form.get("code").map(String::as_str), Some("pkce_code_777"));
+                    assert_eq!(
+                        form.get("client_id").map(String::as_str),
+                        Some("dcr-client-42")
+                    );
+                    let verifier = form
+                        .get("code_verifier")
+                        .expect("missing PKCE code_verifier");
+                    let digest = Sha256::digest(verifier.as_bytes());
+                    let computed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+                    let recorded = expected.lock().await.clone().expect("recorded challenge");
+                    assert_eq!(computed, recorded, "PKCE S256 code_verifier mismatch");
+
+                    Json(serde_json::json!({
+                        "access_token": "pkce_tok_live_888",
+                        "refresh_token": "pkce_ref_888",
+                        "token_type": "Bearer",
+                        "expires_in": 3600
+                    }))
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let paths = AppPaths::resolve(Some(dir.path().to_path_buf()));
+    let backend: Arc<dyn CredentialBackend> = Arc::new(EncryptedFileBackend::new(
+        paths.clone(),
+        EncryptedKeySource::Passphrase(RedactedSecret::new("pkce-pass")),
+    ));
+    let profile_key = canonical_profile_key(&base_url, "browser").unwrap();
+    let mut manager = new_auth_manager(&base_url, false).await.unwrap();
+    manager.set_credential_store(ProfileCredentialStore::new(
+        &profile_key,
+        paths.clone(),
+        Arc::clone(&backend),
+    ));
+
+    let args = AuthLoginArgs {
+        server: base_url.clone(),
+        profile: "browser".into(),
+        grant: AuthGrant::AuthorizationCode,
+        scope: Some("tools:read".into()),
+        client_id: None,
+        client_secret_stdin: false,
+        client_key: None,
+        client_key_alg: "RS256".into(),
+        client_metadata_url: None,
+        client_name: "tea-mcp-test".into(),
+        token_endpoint: None,
+        callback_host: "127.0.0.1".into(),
+        callback_port: None,
+    };
+
+    let expected_challenge_open = Arc::clone(&expected_challenge);
+    let iss_cb = issuer.clone();
+    let (discovered_issuer, exp, grant_label) = run_authorization_code_grant_with_opener(
+        &args,
+        &base_url,
+        &["tools:read".into()],
+        None,
+        manager,
+        move |auth_url| {
+            let parsed = Url::parse(auth_url).expect("valid auth URL");
+            let q: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+            assert_eq!(q.get("response_type").map(String::as_str), Some("code"));
+            assert_eq!(
+                q.get("code_challenge_method").map(String::as_str),
+                Some("S256")
+            );
+            let challenge = q.get("code_challenge").expect("code_challenge").clone();
+            let state = q.get("state").expect("state").clone();
+            let redirect_uri = q.get("redirect_uri").expect("redirect_uri").clone();
+
+            tokio::spawn(async move {
+                *expected_challenge_open.lock().await = Some(challenge);
+                let mut cb = Url::parse(&redirect_uri).unwrap();
+                cb.query_pairs_mut()
+                    .append_pair("code", "pkce_code_777")
+                    .append_pair("state", &state)
+                    .append_pair("iss", &iss_cb);
+                let resp = reqwest::get(cb).await.expect("send loopback callback");
+                assert!(resp.status().is_success());
+            });
+        },
+    )
+    .await
+    .expect("PKCE authorization-code login should succeed");
+
+    assert_eq!(discovered_issuer.as_deref(), Some(issuer.as_str()));
+    assert!(exp.is_some());
+    assert_eq!(grant_label, "authorization-code");
+
+    // Verify encrypted vault does not expose plaintext token and runtime manager loads it cleanly.
+    let raw = std::fs::read_to_string(paths.encrypted_credentials_file()).unwrap();
+    assert!(!raw.contains("pkce_tok_live_888"));
+
+    let mgr = build_runtime_auth_manager(&base_url, "browser", &paths, backend, false, None)
+        .await
+        .unwrap()
+        .expect("PKCE manager must load persisted credentials");
+    assert_eq!(mgr.get_access_token().await.unwrap(), "pkce_tok_live_888");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn authorization_code_callback_rejects_mismatched_state_and_access_denied() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let token_hits_srv = Arc::clone(&token_hits);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let meta_base = base_url.clone();
+    let app = Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || {
+                let b = meta_base.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "issuer": b,
+                        "authorization_endpoint": format!("{b}/authorize"),
+                        "token_endpoint": format!("{b}/token"),
+                        "response_types_supported": ["code"],
+                        "grant_types_supported": ["authorization_code"],
+                        "code_challenge_methods_supported": ["S256"]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/token",
+            post(move || {
+                let hits = Arc::clone(&token_hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "access_token": "should_never_be_issued",
+                        "token_type": "Bearer"
+                    }))
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    for (case_name, send_error) in [("csrf_mismatch", false), ("access_denied", true)] {
+        token_hits.store(0, Ordering::SeqCst);
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf()));
+        let backend: Arc<dyn CredentialBackend> = Arc::new(EncryptedFileBackend::new(
+            paths.clone(),
+            EncryptedKeySource::Passphrase(RedactedSecret::new("neg-pass")),
+        ));
+        let profile_key = canonical_profile_key(&base_url, case_name).unwrap();
+        let mut manager = new_auth_manager(&base_url, false).await.unwrap();
+        manager.set_credential_store(ProfileCredentialStore::new(
+            &profile_key,
+            paths.clone(),
+            Arc::clone(&backend),
+        ));
+
+        let args = AuthLoginArgs {
+            server: base_url.clone(),
+            profile: case_name.into(),
+            grant: AuthGrant::AuthorizationCode,
+            scope: None,
+            client_id: Some("pre-reg-client".into()),
+            client_secret_stdin: false,
+            client_key: None,
+            client_key_alg: "RS256".into(),
+            client_metadata_url: None,
+            client_name: "tea-mcp-test".into(),
+            token_endpoint: None,
+            callback_host: "127.0.0.1".into(),
+            callback_port: None,
+        };
+
+        let err = run_authorization_code_grant_with_opener(
+            &args,
+            &base_url,
+            &[],
+            None,
+            manager,
+            move |auth_url| {
+                let parsed = Url::parse(auth_url).unwrap();
+                let q: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+                let redirect_uri = q.get("redirect_uri").unwrap().clone();
+                tokio::spawn(async move {
+                    let mut cb = Url::parse(&redirect_uri).unwrap();
+                    if send_error {
+                        cb.query_pairs_mut()
+                            .append_pair("error", "access_denied")
+                            .append_pair("error_description", "user rejected");
+                    } else {
+                        cb.query_pairs_mut()
+                            .append_pair("code", "stolen_code")
+                            .append_pair("state", "wrong_csrf_state");
+                    }
+                    let _ = reqwest::get(cb).await;
+                });
+            },
+        )
+        .await
+        .expect_err(&format!("{case_name} must fail"));
+        assert_eq!(err.exit.as_u8(), 4, "case {case_name}: {err}");
+        assert_eq!(
+            token_hits.load(Ordering::SeqCst),
+            0,
+            "case {case_name} must not contact /token"
+        );
+        if send_error {
+            assert!(
+                err.message.contains("access_denied") && err.message.contains("user rejected"),
+                "unexpected access_denied message: {}",
+                err.message
+            );
+        } else {
+            assert!(
+                err.message.to_ascii_lowercase().contains("state"),
+                "unexpected csrf mismatch message: {}",
+                err.message
+            );
+        }
+        assert!(
+            !paths.encrypted_credentials_file().exists(),
+            "case {case_name} must not persist credentials"
+        );
+    }
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn client_credentials_private_key_jwt_signs_assertion_and_persists_token() {
+    use base64::Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for use_discovery in [true, false] {
+        let discovery_hits = Arc::new(AtomicUsize::new(0));
+        let discovery_hits_srv = Arc::clone(&discovery_hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let token_ep = format!("{base_url}/token");
+        let expected_aud = if use_discovery {
+            base_url.clone()
+        } else {
+            token_ep.clone()
+        };
+
+        let meta_base = base_url.clone();
+        let app = Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    let b = meta_base.clone();
+                    let hits = Arc::clone(&discovery_hits_srv);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "issuer": b,
+                            "authorization_endpoint": format!("{b}/authorize"),
+                            "token_endpoint": format!("{b}/token"),
+                            "grant_types_supported": ["client_credentials"],
+                            "token_endpoint_auth_methods_supported": ["private_key_jwt"]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/token",
+                post(move |body: String| {
+                    let aud = expected_aud.clone();
+                    async move {
+                        let form: HashMap<String, String> =
+                            url::form_urlencoded::parse(body.as_bytes())
+                                .into_owned()
+                                .collect();
+                        assert_eq!(
+                            form.get("grant_type").map(String::as_str),
+                            Some("client_credentials")
+                        );
+                        assert_eq!(
+                            form.get("client_assertion_type").map(String::as_str),
+                            Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+                        );
+                        let assertion = form
+                            .get("client_assertion")
+                            .expect("missing client_assertion");
+                        let parts: Vec<&str> = assertion.split('.').collect();
+                        assert_eq!(parts.len(), 3, "client_assertion must be compact JWS");
+
+                        let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(parts[0])
+                            .expect("decode JWT header");
+                        let header: serde_json::Value =
+                            serde_json::from_slice(&header_bytes).unwrap();
+                        assert_eq!(header["alg"], "ES256");
+                        assert_eq!(header["typ"], "client-authentication+jwt");
+
+                        let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(parts[1])
+                            .expect("decode JWT payload");
+                        let claims: serde_json::Value =
+                            serde_json::from_slice(&payload_bytes).unwrap();
+                        assert_eq!(claims["iss"], "jwt-bot");
+                        assert_eq!(claims["sub"], "jwt-bot");
+                        assert_eq!(claims["aud"], aud);
+                        assert!(claims["jti"].as_str().is_some_and(|s| !s.is_empty()));
+                        assert!(claims["exp"].as_i64().is_some());
+
+                        let sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(parts[2])
+                            .expect("decode JWS signature");
+                        assert!(!sig_bytes.is_empty(), "JWS signature must be non-empty");
+
+                        Json(serde_json::json!({
+                            "access_token": "jwt_tok_live_555",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        }))
+                    }
+                }),
+            );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf()));
+        let key_path = dir.path().join("client.pem");
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+
+        let choice = CredentialStoreChoice::EncryptedFile(EncryptedKeySource::Passphrase(
+            RedactedSecret::new("jwt-pass"),
+        ));
+        let backend: Arc<dyn CredentialBackend> = Arc::new(EncryptedFileBackend::new(
+            paths.clone(),
+            EncryptedKeySource::Passphrase(RedactedSecret::new("jwt-pass")),
+        ));
+        let sessions = SessionStore::new(paths.clone());
+
+        let args = AuthLoginArgs {
+            server: base_url.clone(),
+            profile: "jwt-ci".into(),
+            grant: AuthGrant::ClientCredentials,
+            scope: Some("tools:read".into()),
+            client_id: Some("jwt-bot".into()),
+            client_secret_stdin: false,
+            client_key: Some(key_path),
+            client_key_alg: "ES256".into(),
+            client_metadata_url: None,
+            client_name: "tea-mcp".into(),
+            token_endpoint: if use_discovery { None } else { Some(token_ep) },
+            callback_host: "127.0.0.1".into(),
+            callback_port: None,
+        };
+        let non_tty = PromptGate {
+            stdin_tty: false,
+            stdout_tty: false,
+            no_prompt: true,
+            ci: true,
+        };
+
+        let meta = run_auth_login(
+            &args,
+            &paths,
+            &choice,
+            Arc::clone(&backend),
+            &sessions,
+            non_tty,
+            None,
+            false,
+        )
+        .await
+        .expect("private_key_jwt login must succeed");
+        assert_eq!(meta.profile, "jwt-ci");
+        assert_eq!(meta.grant, "client-credentials");
+        if use_discovery {
+            assert!(discovery_hits.load(Ordering::SeqCst) >= 1);
+        } else {
+            assert_eq!(discovery_hits.load(Ordering::SeqCst), 0);
+        }
+
+        let raw = std::fs::read_to_string(paths.encrypted_credentials_file()).unwrap();
+        assert!(!raw.contains("jwt_tok_live_555"));
+
+        let mgr = build_runtime_auth_manager(&base_url, "jwt-ci", &paths, backend, false, None)
+            .await
+            .unwrap()
+            .expect("manager loaded");
+        assert_eq!(mgr.get_access_token().await.unwrap(), "jwt_tok_live_555");
+
+        srv.abort();
+    }
+}
