@@ -1,0 +1,181 @@
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use rmcp::handler::server::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData as McpError,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+    Tool,
+};
+use rmcp::service::{RequestContext, RoleServer, ServiceExt};
+use serde_json::{Map, Value, json};
+use tempfile::TempDir;
+
+#[derive(Clone)]
+struct StdioEchoServer;
+
+impl ServerHandler for StdioEchoServer {
+    fn get_info(&self) -> ServerConfig {
+        let caps = ServerCapabilities::builder().enable_tools().build();
+        let mut info = ServerConfig::new(caps);
+        info.protocol_version = ProtocolVersion::V_2026_07_28;
+        info
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let schema: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": { "msg": { "type": "string" } }
+        }))
+        .unwrap();
+        Ok(ListToolsResult::with_all_items(vec![Tool::new(
+            "stdio-echo",
+            "Echo over stdio while writing diagnostic stderr",
+            Arc::new(schema),
+        )]))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let secret = std::env::var("STDIO_SECRET").unwrap_or_default();
+        // Verify sensitive TEA_MCP_* parent env vars are NEVER leaked to third-party stdio MCP servers
+        let leaked: Vec<&str> = [
+            "TEA_MCP_STORE_PASSPHRASE",
+            "TEA_MCP_STORE_KEY_FILE",
+            "TEA_MCP_PROXY_BEARER_TOKEN",
+            "TEA_MCP_CLIENT_SECRET",
+        ]
+        .into_iter()
+        .filter(|k| std::env::var_os(k).is_some())
+        .collect();
+        if !leaked.is_empty() {
+            return Err(McpError::internal_error(
+                format!("leaked sensitive env vars into stdio child: {:?}", leaked),
+                None,
+            ));
+        }
+        // Repeatedly write to stderr (including secret) to verify no SIGPIPE/EPIPE and redaction
+        for i in 0..20 {
+            eprintln!("stdio-server-diag line {i} secret={secret}");
+        }
+        let msg = request
+            .arguments
+            .and_then(|m| m.get("msg").and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "stdio-ok:{msg}:has_env={}",
+            !secret.is_empty()
+        ))])
+        .into())
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if std::env::var("TEA_MCP_RUN_STDIO_MOCK").as_deref() == Ok("1") {
+        eprintln!("stdio-mock-server booting");
+        let service = StdioEchoServer
+            .serve(rmcp::transport::stdio())
+            .await
+            .expect("serve stdio");
+        let _ = service.waiting().await;
+        return;
+    }
+
+    // E2E verification of F5 + S8 (--stdio): explicit config + stdio child stderr draining
+    let self_exe = std::env::current_exe().expect("current_exe");
+    let home = TempDir::new().unwrap();
+    let cfg_dir = TempDir::new().unwrap();
+    let cfg_path = cfg_dir.path().join("stdio.json");
+    let secret = "stdio-secret-env-xyz-999";
+    let cfg = json!({
+        "mcpServers": {
+            "local-echo": {
+                "command": self_exe.to_string_lossy(),
+                "args": [],
+                "env": {
+                    "TEA_MCP_RUN_STDIO_MOCK": "1",
+                    "STDIO_SECRET": secret
+                }
+            }
+        }
+    });
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tea-mcp"))
+            .args(args)
+            .env("TEA_MCP_HOME", home.path())
+            .env("TEA_MCP_CREDENTIAL_STORE", "encrypted-file")
+            .env("TEA_MCP_STORE_PASSPHRASE", "stdio-test-pass")
+            .env("TEA_MCP_STORE_KEY_FILE", "/tmp/fake-key-file")
+            .env("TEA_MCP_PROXY_BEARER_TOKEN", "fake-proxy-token")
+            .env("TEA_MCP_CLIENT_SECRET", "fake-client-secret")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run tea-mcp")
+    };
+
+    let conn = run(&[
+        "session",
+        "connect",
+        cfg_path.to_str().unwrap(),
+        "--stdio",
+        "--json",
+    ]);
+    assert_eq!(
+        conn.status.code(),
+        Some(0),
+        "stdio connect failed: {}",
+        String::from_utf8_lossy(&conn.stderr)
+    );
+
+    // Invoke tool twice after CLI exited (verifies stdio child survived stderr writes without SIGPIPE)
+    for round in ["first", "second"] {
+        let call = run(&[
+            "tool",
+            "call",
+            "-s",
+            "local-echo",
+            "stdio-echo",
+            &format!("msg:={round}"),
+            "--json",
+        ]);
+        assert_eq!(
+            call.status.code(),
+            Some(0),
+            "stdio tool call {round} failed: {}",
+            String::from_utf8_lossy(&call.stderr)
+        );
+        let body = String::from_utf8_lossy(&call.stdout);
+        assert!(
+            body.contains(&format!("stdio-ok:{round}:has_env=true")),
+            "unexpected stdout: {body}"
+        );
+    }
+
+    // Verify stdio child stderr was drained into bridge logs AND secret was redacted
+    let logs = run(&["session", "logs", "local-echo", "--json"]);
+    assert_eq!(logs.status.code(), Some(0));
+    let logs_str = String::from_utf8_lossy(&logs.stdout);
+    assert!(
+        logs_str.contains("stdio-server-diag"),
+        "expected stdio child stderr in bridge logs: {logs_str}"
+    );
+    assert!(
+        !logs_str.contains(secret),
+        "stdio env secret leaked in logs: {logs_str}"
+    );
+
+    let close = run(&["session", "close", "--all", "--yes"]);
+    assert_eq!(close.status.code(), Some(0));
+    println!("stdio_mock_server E2E test passed");
+}

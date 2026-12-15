@@ -1,0 +1,64 @@
+[package]
+name = "tea-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Universal cross-platform MCP CLI client for AI agents and developers."
+license = "Apache-2.0"
+
+[[bin]]
+name = "tea-mcp"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = "0.6"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+chacha20poly1305 = "0.11"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+clap_complete = "4.6"
+directories = "6"
+hex = "0.4"
+http = "1"
+interprocess = { version = "2.4", features = ["tokio"] }
+jsonschema = { version = "0.66", default-features = false }
+keyring = { version = "4.2", features = ["v1"] }
+open = "5.4"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.13", features = ["json"] }
+rmcp = { version = "3.14", default-features = false, features = [
+  "client",
+  "server",
+  "auth",
+  "auth-client-credentials-jwt",
+  "transport-child-process",
+  "transport-io",
+  "transport-streamable-http-client-reqwest",
+  "reqwest",
+  "transport-streamable-http-server",
+  "chrono",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3.27"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+rcgen = "0.13"
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+
+[[test]]
+name = "stdio_mock_server"
+path = "tests/stdio_mock_server.rs"
+harness = false

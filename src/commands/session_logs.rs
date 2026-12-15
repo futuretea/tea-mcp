@@ -1,0 +1,129 @@
+use std::time::Duration;
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+
+use crate::bridge::protocol::BridgeLogEntry;
+use crate::cli::SessionLogsArgs;
+use crate::error::AppError;
+
+use super::CommandContext;
+
+pub fn parse_since_cutoff(raw: &str) -> Result<DateTime<Utc>, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::usage(
+            "Empty `--since` value.",
+            Some("Provide an RFC3339 timestamp (e.g. 2026-12-14T18:00:00Z) or relative duration (e.g. 5m, 1h, 30s).".into()),
+        ));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    if trimmed.len() >= 2 {
+        let (num_part, unit) = trimmed.split_at(trimmed.len() - 1);
+        if let Ok(n) = num_part.parse::<i64>()
+            && n >= 0
+        {
+            let delta = match unit {
+                "s" | "S" => Some(ChronoDuration::seconds(n)),
+                "m" | "M" => Some(ChronoDuration::minutes(n)),
+                "h" | "H" => Some(ChronoDuration::hours(n)),
+                "d" | "D" => Some(ChronoDuration::days(n)),
+                _ => None,
+            };
+            if let Some(d) = delta {
+                return Ok(Utc::now() - d);
+            }
+        }
+    }
+    Err(AppError::usage(
+        format!("Invalid `--since` value `{raw}`."),
+        Some(
+            "Use an RFC3339 timestamp (e.g. `2026-12-14T18:00:00Z`) or relative duration (`30s`, `5m`, `2h`, `1d`)."
+                .into(),
+        ),
+    ))
+}
+
+fn entry_matches_cutoff(entry: &BridgeLogEntry, cutoff: Option<DateTime<Utc>>) -> bool {
+    let Some(min_ts) = cutoff else {
+        return true;
+    };
+    DateTime::parse_from_rfc3339(&entry.timestamp)
+        .map(|dt| dt.with_timezone(&Utc) >= min_ts)
+        .unwrap_or(false)
+}
+
+pub async fn run_logs(ctx: &CommandContext, args: SessionLogsArgs) -> Result<(), AppError> {
+    let cutoff = match args.since.as_deref() {
+        Some(raw) => Some(parse_since_cutoff(raw)?),
+        None => None,
+    };
+    let session = ctx.resolve_session(args.name.as_deref())?;
+    let log_path = ctx.paths.session_log_file(&session);
+    let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let total_lines = content.lines().count();
+    let mut entries: Vec<BridgeLogEntry> = content
+        .lines()
+        .filter_map(|l| serde_json::from_str::<BridgeLogEntry>(l).ok())
+        .filter(|e| entry_matches_cutoff(e, cutoff))
+        .collect();
+    if entries.len() > args.lines {
+        entries = entries.split_off(entries.len() - args.lines);
+    }
+    if ctx.output.json {
+        let val = serde_json::to_value(&entries)
+            .map_err(|e| AppError::server(format!("Serialize logs failed: {e}"), None))?;
+        ctx.emit_json(val, &["timestamp", "level", "message"])?;
+    } else {
+        for e in &entries {
+            println!("{} [{}] {}", e.timestamp, e.level, e.message);
+        }
+    }
+    if args.follow {
+        let mut seen_lines = total_lines;
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let next = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let lines: Vec<&str> = next.lines().collect();
+            // Handle 4 MiB log rotation cleanly
+            if lines.len() < seen_lines {
+                seen_lines = 0;
+            }
+            if lines.len() > seen_lines {
+                for line in &lines[seen_lines..] {
+                    if let Ok(e) = serde_json::from_str::<BridgeLogEntry>(line)
+                        && entry_matches_cutoff(&e, cutoff)
+                    {
+                        if ctx.output.json {
+                            if let Ok(val) = serde_json::to_value(&e) {
+                                let _ = ctx.emit_json(val, &["timestamp", "level", "message"]);
+                            }
+                        } else {
+                            println!("{} [{}] {}", e.timestamp, e.level, e.message);
+                        }
+                    }
+                }
+                seen_lines = lines.len();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_since_cutoff_accepts_rfc3339_and_relative_and_rejects_invalid() {
+        let dt = parse_since_cutoff("2026-12-14T18:00:00Z").unwrap();
+        assert_eq!(dt.to_rfc3339(), "2026-12-14T18:00:00+00:00");
+        assert!(parse_since_cutoff("5m").is_ok());
+        assert!(parse_since_cutoff("2h").is_ok());
+        assert!(parse_since_cutoff("30s").is_ok());
+        assert!(parse_since_cutoff("1d").is_ok());
+        let err = parse_since_cutoff("not-a-time").unwrap_err();
+        assert_eq!(err.exit.as_u8(), 1);
+    }
+}

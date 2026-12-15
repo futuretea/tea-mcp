@@ -1,0 +1,11 @@
+pub mod auth;
+pub mod bridge;
+pub mod cli;
+pub mod commands;
+pub mod config;
+pub mod error;
+pub mod mcp;
+pub mod output;
+pub mod paths;
+pub mod proxy;
+pub mod storage;
