@@ -1,7 +1,7 @@
 pub mod store;
 
 use crate::auth::store::ProfileCredentialStore;
-use crate::cli::args::{CredentialStoreChoice, PromptGate};
+use crate::cli::args::{CredentialStoreChoice, PromptGate, format_host_port, strip_host_brackets};
 use crate::cli::{AuthGrant, AuthLoginArgs};
 use crate::config::normalize_server_url;
 use crate::error::{AppError, RedactedSecret, redact_text};
@@ -269,8 +269,9 @@ async fn bind_oauth_callback_listener(
             Some("Use `--callback-host 127.0.0.1` (default) per RFC 8252 §7.3.".into()),
         ));
     }
+    let bind_host = strip_host_brackets(&args.callback_host);
     let port = args.callback_port.unwrap_or(0);
-    let listener = tokio::net::TcpListener::bind((args.callback_host.as_str(), port))
+    let listener = tokio::net::TcpListener::bind((bind_host, port))
         .await
         .map_err(|e| {
             AppError::network(
@@ -284,7 +285,10 @@ async fn bind_oauth_callback_listener(
         .local_addr()
         .map_err(|e| AppError::server(format!("local_addr failed: {e}"), None))?
         .port();
-    let redirect_uri = format!("http://{}:{bound_port}/callback", args.callback_host);
+    let redirect_uri = format!(
+        "http://{}/callback",
+        format_host_port(bind_host, bound_port)
+    );
     Ok((listener, redirect_uri))
 }
 

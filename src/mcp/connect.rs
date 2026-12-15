@@ -1,8 +1,9 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue};
+use regex::Regex;
 use rmcp::model::ProtocolVersion;
 use rmcp::service::{
     ClientInitializeError, ClientLifecycleMode, RoleClient, RunningService,
@@ -29,7 +30,7 @@ async fn connect_with_auto_fallback<F, T, E, A>(
     mut make_transport: F,
     notify_tx: &mpsc::Sender<McpNotification>,
     timeout: Duration,
-    known_secrets: &[String],
+    known_secrets: &std::sync::RwLock<Vec<String>>,
     profile_hint: Option<&str>,
 ) -> Result<RunningService<RoleClient, TeaClientHandler>, AppError>
 where
@@ -74,7 +75,7 @@ where
     }
 }
 
-fn register_secret_in_sink(sink: &std::sync::RwLock<Vec<String>>, raw: &str) {
+pub fn register_secret_in_sink(sink: &std::sync::RwLock<Vec<String>>, raw: &str) {
     if let Ok(mut guard) = sink.write() {
         let mut variants = Vec::new();
         push_secret_variants(&mut variants, raw);
@@ -129,7 +130,6 @@ async fn connect_http_target(
     let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(url);
     transport_cfg.custom_headers = custom_headers;
     transport_cfg.reinit_on_expired_session = false;
-    let secrets_snap = known_secrets.read().map(|g| g.clone()).unwrap_or_default();
 
     if let Some(mgr) = auth_manager {
         let auth_client = AuthClient::new(http_client, mgr);
@@ -142,7 +142,7 @@ async fn connect_http_target(
             },
             notify_tx,
             timeout,
-            &secrets_snap,
+            known_secrets,
             profile_hint,
         )
         .await
@@ -156,7 +156,7 @@ async fn connect_http_target(
             },
             notify_tx,
             timeout,
-            &secrets_snap,
+            known_secrets,
             profile_hint,
         )
         .await
@@ -175,7 +175,6 @@ async fn connect_stdio_target(
     for v in env.values() {
         register_secret_in_sink(known_secrets, v.expose());
     }
-    let secrets_snap = known_secrets.read().map(|g| g.clone()).unwrap_or_default();
     let tx_stderr = notify_tx.clone();
     connect_with_auto_fallback(
         || {
@@ -215,7 +214,7 @@ async fn connect_stdio_target(
         },
         notify_tx,
         timeout,
-        &secrets_snap,
+        known_secrets,
         profile_hint,
     )
     .await
@@ -326,20 +325,19 @@ pub(crate) fn timeout_err(op: &str, non_idempotent: bool) -> AppError {
 
 fn map_init_err(
     err: ClientInitializeError,
-    secrets: &[String],
+    known_secrets: &std::sync::RwLock<Vec<String>>,
     profile_hint: Option<&str>,
 ) -> AppError {
-    map_error_string(&format!("{err}"), secrets, profile_hint, false)
+    let secrets = known_secrets.read().map(|g| g.clone()).unwrap_or_default();
+    map_error_string(&format!("{err}"), &secrets, profile_hint, false)
 }
 
-const AUTH_ERROR_MARKERS: &[&str] = &[
-    "401",
-    "403",
-    "unauthorized",
-    "forbidden",
-    "authrequired",
-    "auth required",
-];
+const AUTH_ERROR_MARKERS: &[&str] = &["unauthorized", "forbidden", "authrequired", "auth required"];
+
+fn auth_status_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b(401|403)\b").expect("valid regex"))
+}
 
 const TRANSPORT_ERROR_MARKERS: &[&str] = &[
     "certificate",
@@ -363,7 +361,9 @@ pub(crate) fn map_error_string(
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let safe = redact_text(raw, &secret_refs);
     let lower = safe.to_lowercase();
-    if AUTH_ERROR_MARKERS.iter().any(|m| lower.contains(m)) {
+    if AUTH_ERROR_MARKERS.iter().any(|m| lower.contains(m))
+        || auth_status_code_regex().is_match(&lower)
+    {
         let hint = match profile_hint {
             Some(p) => format!(
                 "Re-authenticate profile `{p}` with `tea-mcp auth login <server-url> --profile {p}`."

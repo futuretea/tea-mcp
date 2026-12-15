@@ -1,7 +1,7 @@
 mod connect;
 pub mod schema;
 
-pub use connect::{connect_rmcp, push_secret_variants};
+pub use connect::{connect_rmcp, push_secret_variants, register_secret_in_sink};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use rmcp::transport::auth::AuthorizationManager;
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-use crate::error::{AppError, RedactedSecret};
+use crate::error::{AppError, RedactedSecret, redact_text};
 use connect::{map_error_string, parse_logging_level, timeout_err};
 
 #[derive(Debug, Clone)]
@@ -167,6 +167,11 @@ impl RmcpClient {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
+        if let ServiceError::McpError(data) = err {
+            let secret_refs: Vec<&str> = snapshot.iter().map(String::as_str).collect();
+            let safe = redact_text(&format!("{data}"), &secret_refs);
+            return AppError::server(format!("MCP server error: {safe}"), None);
+        }
         map_error_string(
             &format!("{err}"),
             &snapshot,

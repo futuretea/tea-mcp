@@ -160,7 +160,9 @@ pub struct BridgeLogEntry {
 }
 
 pub fn append_redacted_log(log_path: &Path, level: &str, message: &str, secrets: &[String]) {
-    if let Some(parent) = log_path.parent() {
+    if let Some(parent) = log_path.parent()
+        && !parent.exists()
+    {
         let _ = crate::paths::create_private_dir(parent);
     }
     if let Ok(meta) = std::fs::metadata(log_path)

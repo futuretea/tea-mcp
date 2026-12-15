@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashSet};
-use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,6 +12,7 @@ use crate::storage::credentials::{auth_slot, build_credential_backend, session_s
 use crate::storage::sessions::{SessionRecord, SessionStore, is_bridge_alive};
 
 use super::CommandContext;
+use super::session::wait_for_bridge_exit;
 
 const CLEAN_FIELDS: &[&str] = &[
     "dryRun",
@@ -26,20 +26,12 @@ fn confirm_destructive_clean(ctx: &CommandContext, args: &CleanArgs) -> Result<(
     if args.dry_run || args.yes {
         return Ok(());
     }
-    if !ctx.prompt_gate.allow_interactive() {
-        return Err(AppError::usage(
-            "Destructive `clean` requires confirmation in non-interactive mode.",
-            Some("Preview with `--dry-run` or re-run with `--yes`.".into()),
-        ));
-    }
-    eprint!("Proceed with destructive cleanup? [y/N]: ");
-    let _ = io::stderr().flush();
-    let mut ans = String::new();
-    let _ = io::stdin().read_line(&mut ans);
-    if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        return Err(AppError::cancelled("Aborted clean."));
-    }
-    Ok(())
+    ctx.confirm_interactive(
+        "Proceed with destructive cleanup? [y/N]: ",
+        "Destructive `clean` requires confirmation in non-interactive mode.",
+        "Preview with `--dry-run` or re-run with `--yes`.",
+        "Aborted clean.",
+    )
 }
 
 async fn shutdown_and_clean_session(
@@ -56,13 +48,7 @@ async fn shutdown_and_clean_session(
         Some(&ctx.store_choice),
     )
     .await;
-    let lock_path = Path::new(&rec.bridge_lock_path);
-    for _ in 0..20 {
-        if !is_bridge_alive(lock_path) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_bridge_exit(Path::new(&rec.bridge_lock_path), Duration::from_secs(2)).await;
     if rec.has_session_secrets {
         let backend = build_credential_backend(ctx.paths.clone(), &ctx.store_choice);
         if let Err(err) = backend.delete_secret(&session_slot(&rec.name)) {

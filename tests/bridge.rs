@@ -33,7 +33,7 @@ use tea_mcp::paths::AppPaths;
 use tea_mcp::storage::credentials::{
     CredentialBackend, SessionSecretBundle, build_credential_backend, session_slot,
 };
-use tea_mcp::storage::sessions::{SessionStore, SessionTargetSpec};
+use tea_mcp::storage::sessions::{SessionStore, SessionTargetSpec, is_bridge_alive};
 use tempfile::TempDir;
 use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
 
@@ -427,10 +427,26 @@ async fn bridge_crash_respawn_reloads_session_secrets_via_stdin_and_syncs_subscr
         credential_store_choice: Some(store_choice.clone()),
     };
 
-    let (_rec, first_pid) =
+    let (first_rec, first_pid) =
         spawn_bridge_detached_with_bin(&paths, &frame, Duration::from_secs(10), Some(bin_path))
             .await
             .expect("detached bridge must start");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sock_mode = std::fs::metadata(&first_rec.ipc_endpoint)
+            .expect("unix socket must exist")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            sock_mode, 0o600,
+            "bridge Unix IPC socket must enforce 0600 permissions"
+        );
+    }
+    #[cfg(windows)]
+    let _ = &first_rec;
 
     // Subscribe to resource and verify initial atomic sync
     let synced_file = dir.path().join("synced.txt");
@@ -461,20 +477,39 @@ async fn bridge_crash_respawn_reloads_session_secrets_via_stdin_and_syncs_subscr
     }
     assert_eq!(std::fs::read_to_string(&synced_file).unwrap(), "v2-pushed");
 
-    // Force-kill the first bridge process to simulate crash
+    // Force-kill the first bridge process to simulate crash using async Command + bounded lock poll
     #[cfg(unix)]
     {
-        let _ = std::process::Command::new("kill")
+        let status = tokio::process::Command::new("kill")
             .args(["-9", &first_pid.to_string()])
-            .status();
+            .status()
+            .await
+            .expect("spawn kill");
+        assert!(status.success(), "kill -9 {first_pid} failed: {status}");
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
+        let status = tokio::process::Command::new("taskkill")
             .args(["/F", "/PID", &first_pid.to_string()])
-            .status();
+            .status()
+            .await
+            .expect("spawn taskkill");
+        assert!(
+            status.success(),
+            "taskkill /F /PID {first_pid} failed: {status}"
+        );
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first_lock = Path::new(&first_rec.bridge_lock_path);
+    for _ in 0..60 {
+        if !is_bridge_alive(first_lock) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !is_bridge_alive(first_lock),
+        "killed bridge must release liveness lock"
+    );
 
     // Issue idempotent ListTools: client must reload session:demo secret from CredentialBackend
     // and respawn bridge via stdin bootstrap frame

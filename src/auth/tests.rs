@@ -673,3 +673,56 @@ async fn client_credentials_private_key_jwt_signs_assertion_and_persists_token()
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn bind_oauth_callback_listener_enforces_loopback_and_brackets_ipv6() {
+    let make_args = |host: &str| AuthLoginArgs {
+        server: "https://mcp.example.com".into(),
+        profile: "default".into(),
+        grant: AuthGrant::AuthorizationCode,
+        scope: None,
+        client_id: None,
+        client_secret_stdin: false,
+        client_key: None,
+        client_key_alg: "RS256".into(),
+        client_metadata_url: None,
+        client_name: "tea-mcp".into(),
+        token_endpoint: None,
+        callback_host: host.into(),
+        callback_port: None,
+    };
+
+    for non_loopback in ["0.0.0.0", "192.168.1.5", "evil.example.com"] {
+        let err = bind_oauth_callback_listener(&make_args(non_loopback))
+            .await
+            .expect_err(&format!("non-loopback `{non_loopback}` must be rejected"));
+        assert_eq!(err.exit.as_u8(), 1, "host {non_loopback}: {err}");
+    }
+
+    for loopback in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+        let res = bind_oauth_callback_listener(&make_args(loopback)).await;
+        // Skip IPv6 bind only if the host OS has IPv6 loopback disabled.
+        let (listener, redirect_uri) = match res {
+            Ok(pair) => pair,
+            Err(err)
+                if matches!(loopback, "::1" | "[::1]")
+                    && (err.message.contains("Cannot assign requested address")
+                        || err.message.contains("Address family not supported")) =>
+            {
+                continue;
+            }
+            Err(err) => panic!("loopback `{loopback}` must bind cleanly: {err}"),
+        };
+        let parsed = Url::parse(&redirect_uri)
+            .unwrap_or_else(|e| panic!("redirect_uri `{redirect_uri}` must be a valid URL: {e}"));
+        assert_eq!(parsed.scheme(), "http");
+        assert_eq!(parsed.path(), "/callback");
+        if matches!(loopback, "::1" | "[::1]") {
+            assert!(
+                redirect_uri.starts_with("http://[::1]:"),
+                "IPv6 redirect_uri must bracket host: {redirect_uri}"
+            );
+        }
+        drop(listener);
+    }
+}

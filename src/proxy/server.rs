@@ -26,9 +26,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, broadcast, oneshot};
 
-use crate::cli::args::parse_proxy_bind;
+use crate::cli::args::{format_host_port, parse_proxy_bind};
 use crate::error::{AppError, RedactedSecret, redact_text};
-use crate::mcp::{McpNotification, McpUpstream, push_secret_variants};
+use crate::mcp::{McpNotification, McpUpstream, register_secret_in_sink};
 
 pub struct ProxyConfig {
     pub bind: String,
@@ -154,7 +154,7 @@ impl ServerHandler for ProxyServerHandler {
             .list_tools()
             .await
             .map_err(|e| self.map_err(e))?;
-        Ok(ListToolsResult::with_all_items(tools))
+        self.redact_payload(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -180,7 +180,7 @@ impl ServerHandler for ProxyServerHandler {
             .list_resources()
             .await
             .map_err(|e| self.map_err(e))?;
-        Ok(ListResourcesResult::with_all_items(list))
+        self.redact_payload(ListResourcesResult::with_all_items(list))
     }
 
     async fn list_resource_templates(
@@ -193,7 +193,7 @@ impl ServerHandler for ProxyServerHandler {
             .list_resource_templates()
             .await
             .map_err(|e| self.map_err(e))?;
-        Ok(ListResourceTemplatesResult::with_all_items(list))
+        self.redact_payload(ListResourceTemplatesResult::with_all_items(list))
     }
 
     async fn read_resource(
@@ -219,7 +219,7 @@ impl ServerHandler for ProxyServerHandler {
             .list_prompts()
             .await
             .map_err(|e| self.map_err(e))?;
-        Ok(ListPromptsResult::with_all_items(list))
+        self.redact_payload(ListPromptsResult::with_all_items(list))
     }
 
     async fn get_prompt(
@@ -265,21 +265,23 @@ impl ServerHandler for ProxyServerHandler {
         loop {
             tokio::select! {
                 _ = subscription.cancelled() => break,
-                Ok(notif) = rx.recv() => {
-                    match notif {
-                        McpNotification::ResourceUpdated { uri } => {
+                item = rx.recv() => {
+                    match item {
+                        Ok(McpNotification::ResourceUpdated { uri }) => {
                             let _ = subscription.sink().notify_resource_updated(uri).await;
                         }
-                        McpNotification::ToolsListChanged => {
+                        Ok(McpNotification::ToolsListChanged) => {
                             let _ = subscription.sink().notify_tool_list_changed().await;
                         }
-                        McpNotification::ResourcesListChanged => {
+                        Ok(McpNotification::ResourcesListChanged) => {
                             let _ = subscription.sink().notify_resource_list_changed().await;
                         }
-                        McpNotification::PromptsListChanged => {
+                        Ok(McpNotification::PromptsListChanged) => {
                             let _ = subscription.sink().notify_prompt_list_changed().await;
                         }
-                        McpNotification::LogMessage { .. } => {}
+                        Ok(McpNotification::LogMessage { .. })
+                        | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }
@@ -318,8 +320,8 @@ impl ServerHandler for ProxyServerHandler {
                                     break;
                                 }
                             }
-                            Ok(_) => {}
-                            Err(_) => break,
+                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
                 }
@@ -379,17 +381,9 @@ fn validate_proxy_token(
 }
 
 fn expand_proxy_secret_variants(secrets: &RwLock<Vec<String>>) {
-    if let Ok(mut guard) = secrets.write() {
-        let initial: Vec<String> = guard.clone();
-        for s in initial {
-            let mut variants = Vec::new();
-            push_secret_variants(&mut variants, &s);
-            for v in variants {
-                if !guard.contains(&v) {
-                    guard.push(v);
-                }
-            }
-        }
+    let initial = secrets.read().map(|g| g.clone()).unwrap_or_default();
+    for s in &initial {
+        register_secret_in_sink(secrets, s);
     }
 }
 
@@ -438,21 +432,23 @@ pub async fn start_proxy_server(
     }
     let cancel_token = http_cfg.cancellation_token.clone();
 
-    let handler = ProxyServerHandler {
-        upstream,
-        notifications,
-        upstream_secrets: config.upstream_secrets,
-        legacy_subs: Arc::new(Mutex::new(HashMap::new())),
-    };
+    let upstream_secrets = config.upstream_secrets;
     let service: StreamableHttpService<ProxyServerHandler, LocalSessionManager> =
-        StreamableHttpService::new(move || Ok(handler.clone()), Default::default(), http_cfg);
+        StreamableHttpService::new(
+            move || {
+                Ok(ProxyServerHandler {
+                    upstream: Arc::clone(&upstream),
+                    notifications: notifications.clone(),
+                    upstream_secrets: Arc::clone(&upstream_secrets),
+                    legacy_subs: Arc::new(Mutex::new(HashMap::new())),
+                })
+            },
+            Default::default(),
+            http_cfg,
+        );
     let app = build_proxy_router(service, validated_token);
 
-    let bind_addr = if spec.host.contains(':') && !spec.host.starts_with('[') {
-        format!("[{}]:{}", spec.host, spec.port)
-    } else {
-        format!("{}:{}", spec.host, spec.port)
-    };
+    let bind_addr = format_host_port(&spec.host, spec.port);
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .map_err(|e| {

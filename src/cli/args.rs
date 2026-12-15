@@ -262,6 +262,21 @@ pub fn resolve_session_name(
     }
 }
 
+/// Strip optional surrounding IPv6 brackets (`[::1]` -> `::1`).
+pub fn strip_host_brackets(host: &str) -> &str {
+    host.trim().trim_start_matches('[').trim_end_matches(']')
+}
+
+/// Format a host and port in RFC 3986 / socket-address form, bracketing IPv6 literals.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let clean = strip_host_brackets(host);
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
 pub fn parse_proxy_bind(raw: &str) -> Result<ProxyBindSpec, AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -411,31 +426,71 @@ mod tests {
     }
 
     #[test]
-    fn prompt_gate_disables_interaction_in_ci_or_non_tty() {
-        let ci_gate = PromptGate {
+    fn prompt_gate_allows_interactive_and_disables_on_any_blocking_condition() {
+        let interactive = PromptGate {
             stdin_tty: true,
             stdout_tty: true,
             no_prompt: false,
-            ci: true,
-        };
-        assert!(!ci_gate.allow_interactive());
-
-        let pipe_gate = PromptGate {
-            stdin_tty: true,
-            stdout_tty: false,
-            no_prompt: false,
             ci: false,
         };
-        assert!(!pipe_gate.allow_interactive());
+        assert!(interactive.allow_interactive());
+
+        for (label, gate) in [
+            (
+                "ci",
+                PromptGate {
+                    ci: true,
+                    ..interactive
+                },
+            ),
+            (
+                "no_prompt",
+                PromptGate {
+                    no_prompt: true,
+                    ..interactive
+                },
+            ),
+            (
+                "non_tty_stdin",
+                PromptGate {
+                    stdin_tty: false,
+                    ..interactive
+                },
+            ),
+            (
+                "non_tty_stdout",
+                PromptGate {
+                    stdout_tty: false,
+                    ..interactive
+                },
+            ),
+        ] {
+            assert!(
+                !gate.allow_interactive(),
+                "expected PromptGate to block interactive prompt when `{label}`"
+            );
+        }
     }
 
     #[test]
-    fn parses_proxy_bind_defaults_loopback_and_detects_wildcard() {
+    fn parses_proxy_bind_defaults_loopback_ipv6_and_detects_wildcard() {
         let default_host = parse_proxy_bind("8787").unwrap();
         assert_eq!(default_host.host, "127.0.0.1");
         assert_eq!(default_host.port, 8787);
         assert!(default_host.is_loopback);
         assert!(!default_host.is_wildcard);
+        assert_eq!(
+            format_host_port(&default_host.host, default_host.port),
+            "127.0.0.1:8787"
+        );
+
+        let ipv6 = parse_proxy_bind("[::1]:8787").unwrap();
+        assert_eq!(ipv6.host, "::1");
+        assert_eq!(ipv6.port, 8787);
+        assert!(ipv6.is_loopback);
+        assert!(!ipv6.is_wildcard);
+        assert_eq!(format_host_port(&ipv6.host, ipv6.port), "[::1]:8787");
+        assert_eq!(format_host_port("[::1]", 8787), "[::1]:8787");
 
         let wildcard = parse_proxy_bind("0.0.0.0:8787").unwrap();
         assert_eq!(wildcard.host, "0.0.0.0");

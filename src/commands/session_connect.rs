@@ -6,13 +6,13 @@ use crate::auth::canonical_profile_key;
 use crate::bridge::client::{send_session_request, spawn_bridge_detached};
 use crate::bridge::protocol::{BridgeBootstrapFrame, IpcMethod};
 use crate::cli::SessionConnectArgs;
-use crate::cli::args::parse_proxy_bind;
+use crate::cli::args::{format_host_port, parse_proxy_bind};
 use crate::config::{ConfigLoadOptions, LoadedTarget, load_connect_targets, parse_cli_headers};
 use crate::error::{AppError, RedactedSecret};
 use crate::storage::credentials::{SessionSecretBundle, build_credential_backend, session_slot};
 use crate::storage::sessions::{ProfilesRegistry, SessionStore, SessionTargetSpec};
 
-use super::session::format_target;
+use super::session::{format_proxy_url, format_target};
 use super::{CommandContext, read_secret_from_stdin};
 
 const CONNECT_FIELDS: &[&str] = &[
@@ -31,6 +31,17 @@ const CONNECT_FIELDS: &[&str] = &[
 fn resolve_proxy_options(
     args: &SessionConnectArgs,
 ) -> Result<(Option<String>, Option<RedactedSecret>), AppError> {
+    let Some(raw_proxy) = &args.proxy else {
+        if args.proxy_bearer_token_stdin {
+            return Err(AppError::usage(
+                "`--proxy-bearer-token-stdin` requires `--proxy`.",
+                Some("Pass `--proxy <port>` or `--proxy <host>:<port>` alongside `--proxy-bearer-token-stdin`.".into()),
+            ));
+        }
+        return Ok((None, None));
+    };
+
+    let spec = parse_proxy_bind(raw_proxy)?;
     let proxy_token = if args.proxy_bearer_token_stdin {
         let tok = read_secret_from_stdin("--proxy-bearer-token-stdin")?;
         if tok.expose().trim().is_empty() {
@@ -41,30 +52,30 @@ fn resolve_proxy_options(
         }
         Some(tok)
     } else {
-        std::env::var("TEA_MCP_PROXY_BEARER_TOKEN")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(RedactedSecret::new)
+        match std::env::var("TEA_MCP_PROXY_BEARER_TOKEN") {
+            Ok(v) if v.trim().is_empty() => {
+                return Err(AppError::auth(
+                    "Proxy bearer token in `TEA_MCP_PROXY_BEARER_TOKEN` cannot be empty or whitespace-only.",
+                    Some("Set a non-empty `TEA_MCP_PROXY_BEARER_TOKEN` or unset it for loopback-only proxy.".into()),
+                ));
+            }
+            Ok(v) => Some(RedactedSecret::new(v)),
+            Err(_) => None,
+        }
     };
 
-    let normalized_proxy = if let Some(raw_proxy) = &args.proxy {
-        let spec = parse_proxy_bind(raw_proxy)?;
-        if !spec.is_loopback && proxy_token.is_none() {
-            return Err(AppError::auth(
-                format!(
-                    "Refusing to bind `--proxy {raw_proxy}` on non-loopback interface without bearer token."
-                ),
-                Some(
-                    "Pass `--proxy-bearer-token-stdin` or set `TEA_MCP_PROXY_BEARER_TOKEN`, or bind to `127.0.0.1`."
-                        .into(),
-                ),
-            ));
-        }
-        Some(format!("{}:{}", spec.host, spec.port))
-    } else {
-        None
-    };
-    Ok((normalized_proxy, proxy_token))
+    if !spec.is_loopback && proxy_token.is_none() {
+        return Err(AppError::auth(
+            format!(
+                "Refusing to bind `--proxy {raw_proxy}` on non-loopback interface without bearer token."
+            ),
+            Some(
+                "Pass `--proxy-bearer-token-stdin` or set `TEA_MCP_PROXY_BEARER_TOKEN`, or bind to `127.0.0.1`."
+                    .into(),
+            ),
+        ));
+    }
+    Ok((Some(format_host_port(&spec.host, spec.port)), proxy_token))
 }
 
 fn validate_loaded_targets(
@@ -213,7 +224,7 @@ async fn collect_connected_summary(
     .unwrap_or(0);
 
     let (transport, target_display) = format_target(&rec.target);
-    let proxy_url = rec.proxy_bind.as_ref().map(|b| format!("http://{b}/mcp"));
+    let proxy_url = rec.proxy_bind.as_deref().map(format_proxy_url);
     let server_info = status_res
         .as_ref()
         .and_then(|r| r.data.get("serverInfo").cloned())
@@ -303,4 +314,26 @@ pub(super) async fn run_connect(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_proxy_options_brackets_ipv6_loopback() {
+        let args = SessionConnectArgs {
+            target: None,
+            name: None,
+            headers: vec![],
+            profile: None,
+            no_profile: false,
+            stdio: false,
+            trust_cwd_config: false,
+            proxy: Some("[::1]:8787".into()),
+            proxy_bearer_token_stdin: false,
+        };
+        let (normalized, _) = resolve_proxy_options(&args).expect("IPv6 loopback proxy must parse");
+        assert_eq!(normalized.as_deref(), Some("[::1]:8787"));
+    }
 }

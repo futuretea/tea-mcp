@@ -91,6 +91,12 @@ impl ServerHandler for TestMcpServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if request.name.as_ref() == "domain-err" {
+            return Err(McpError::invalid_params(
+                "Cannot edit closed issue 4012 (timeout policy)",
+                None,
+            ));
+        }
         let q = request
             .arguments
             .and_then(|m| m.get("q").and_then(|v| v.as_str()).map(str::to_string))
@@ -434,4 +440,196 @@ async fn tls_rejects_self_signed_by_default_and_allows_insecure_with_warning() {
         outcome.warnings
     );
     outcome.client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_protocol_error_with_digits_or_transport_words_maps_to_server_exit_2() {
+    let (url, _) = spawn_http_mcp_server(true).await;
+    let (notify_tx, _) = mpsc::channel(8);
+    let outcome = connect_rmcp(
+        McpConnectOptions {
+            target: McpTransportTarget::Http {
+                url,
+                headers: HashMap::new(),
+            },
+            timeout: Duration::from_secs(5),
+            insecure: false,
+            auth_manager: None,
+            profile_hint: None,
+            shared_secrets: None,
+        },
+        notify_tx,
+    )
+    .await
+    .unwrap();
+
+    let err = outcome
+        .client
+        .call_tool("domain-err", None)
+        .await
+        .expect_err("domain-err must fail");
+    assert_eq!(
+        err.exit.as_u8(),
+        2,
+        "MCP JSON-RPC ErrorData must map to exit 2 (server), got: {err:?}"
+    );
+    outcome.client.close().await.unwrap();
+
+    // Verify map_error_string word-boundary HTTP 401/403 detection.
+    assert_eq!(
+        map_error_string("Record 4012 not found", &[], None, false)
+            .exit
+            .as_u8(),
+        2
+    );
+    assert_eq!(
+        map_error_string("HTTP status 401 Unauthorized", &[], None, false)
+            .exit
+            .as_u8(),
+        4
+    );
+    assert_eq!(
+        map_error_string("upstream returned 403", &[], None, false)
+            .exit
+            .as_u8(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn expired_http_session_404_during_tool_call_never_reinitializes_or_replays() {
+    use axum::body::to_bytes;
+    use axum::extract::Request;
+    use axum::middleware::{self, Next};
+    use axum::response::Response;
+    use std::sync::atomic::AtomicUsize;
+
+    let (tx, _) = broadcast::channel(16);
+    let server = TestMcpServer {
+        modern: true,
+        updates: tx,
+        subscribed_legacy: Arc::new(AtomicBool::new(false)),
+    };
+    let service: StreamableHttpService<TestMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            move || Ok(server.clone()),
+            Default::default(),
+            StreamableHttpServerConfig::default(),
+        );
+
+    let tool_call_hits = Arc::new(AtomicUsize::new(0));
+    let tool_call_hits_mw = Arc::clone(&tool_call_hits);
+    let app = Router::new()
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            let hits = Arc::clone(&tool_call_hits_mw);
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = to_bytes(body, 1024 * 1024).await.unwrap_or_default();
+                if String::from_utf8_lossy(&bytes).contains("\"tools/call\"") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(axum::body::Body::from("session expired"))
+                        .unwrap();
+                }
+                let rebuilt = Request::from_parts(parts, axum::body::Body::from(bytes));
+                next.run(rebuilt).await
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (notify_tx, _) = mpsc::channel(8);
+    let outcome = connect_rmcp(
+        McpConnectOptions {
+            target: McpTransportTarget::Http {
+                url: format!("http://127.0.0.1:{}/mcp", addr.port()),
+                headers: HashMap::new(),
+            },
+            timeout: Duration::from_secs(5),
+            insecure: false,
+            auth_manager: None,
+            profile_hint: None,
+            shared_secrets: None,
+        },
+        notify_tx,
+    )
+    .await
+    .expect("initial connect must succeed");
+
+    let err = outcome
+        .client
+        .call_tool("echo", None)
+        .await
+        .expect_err("HTTP 404 expired session must fail without replay");
+    assert!(!err.retryable);
+    assert_eq!(
+        tool_call_hits.load(Ordering::SeqCst),
+        1,
+        "expired HTTP session must never re-initialize and replay tools/call"
+    );
+
+    outcome.client.close().await.unwrap();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn refreshed_oauth_token_registered_during_connect_is_redacted_on_init_failure() {
+    let refreshed_token = "fresh-refreshed-oauth-tok-9876";
+    let shared_secrets = Arc::new(std::sync::RwLock::new(Vec::<String>::new()));
+    let srv_secrets = Arc::clone(&shared_secrets);
+    let app = Router::new().route(
+        "/mcp",
+        any(move || {
+            let secrets = Arc::clone(&srv_secrets);
+            async move {
+                // Simulate AuthClient refreshing an expired OAuth token during handshake
+                // and registering the new token into the shared redaction sink.
+                register_secret_in_sink(&secrets, refreshed_token);
+                (
+                    StatusCode::UNAUTHORIZED,
+                    format!("Unauthorized for token {refreshed_token}"),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (notify_tx, _) = mpsc::channel(8);
+    let err = match connect_rmcp(
+        McpConnectOptions {
+            target: McpTransportTarget::Http {
+                url: format!("http://127.0.0.1:{}/mcp", addr.port()),
+                headers: HashMap::new(),
+            },
+            timeout: Duration::from_secs(5),
+            insecure: false,
+            auth_manager: None,
+            profile_hint: Some("corp".to_string()),
+            shared_secrets: Some(shared_secrets),
+        },
+        notify_tx,
+    )
+    .await
+    {
+        Ok(_) => panic!("401 init failure must error"),
+        Err(e) => e,
+    };
+
+    assert_eq!(err.exit.as_u8(), 4);
+    assert!(
+        !err.message.contains(refreshed_token),
+        "refreshed OAuth token leaked in init error: {}",
+        err.message
+    );
+    assert!(err.message.contains("[REDACTED]"));
+    srv.abort();
 }

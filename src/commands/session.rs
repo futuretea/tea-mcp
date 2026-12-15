@@ -1,4 +1,3 @@
-use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -7,6 +6,7 @@ use serde_json::{Value, json};
 use crate::bridge::client::send_session_request;
 use crate::bridge::protocol::IpcMethod;
 use crate::cli::SessionAction;
+use crate::cli::args::{format_host_port, parse_proxy_bind};
 use crate::error::AppError;
 use crate::output::format_timestamp;
 use crate::storage::credentials::{build_credential_backend, session_slot};
@@ -47,7 +47,7 @@ fn run_list(ctx: &CommandContext) -> Result<(), AppError> {
     for rec in reg.sessions.values() {
         let status = effective_status(rec);
         let (transport, target) = format_target(&rec.target);
-        let proxy_url = rec.proxy_bind.as_ref().map(|b| format!("http://{b}/mcp"));
+        let proxy_url = rec.proxy_bind.as_deref().map(format_proxy_url);
         rows.push(json!({
             "name": rec.name,
             "status": status,
@@ -82,7 +82,7 @@ fn run_list(ctx: &CommandContext) -> Result<(), AppError> {
 async fn run_show(ctx: &CommandContext, name: Option<String>) -> Result<(), AppError> {
     let session = ctx.resolve_session(name.as_deref())?;
     let store = SessionStore::new(ctx.paths.clone());
-    let rec = store
+    let mut rec = store
         .load_sessions()?
         .sessions
         .get(&session)
@@ -101,13 +101,18 @@ async fn run_show(ctx: &CommandContext, name: Option<String>) -> Result<(), AppE
     let server_info = match &live_info {
         Ok(res) => {
             ctx.emit_notices(&res.stderr_notices);
+            if let Ok(latest) = store.load_sessions()
+                && let Some(updated) = latest.sessions.get(&session)
+            {
+                rec = updated.clone();
+            }
             res.data.get("serverInfo").cloned().unwrap_or(Value::Null)
         }
         Err(_) => Value::Null,
     };
 
     let (transport, target) = format_target(&rec.target);
-    let proxy_url = rec.proxy_bind.as_ref().map(|b| format!("http://{b}/mcp"));
+    let proxy_url = rec.proxy_bind.as_deref().map(format_proxy_url);
     let data = json!({
         "name": rec.name,
         "status": effective_status(&rec),
@@ -206,8 +211,24 @@ async fn run_log_level(
     Ok(())
 }
 
+pub(super) async fn wait_for_bridge_exit(lock_path: &Path, max_wait: Duration) {
+    let deadline = std::time::Instant::now() + max_wait;
+    while std::time::Instant::now() < deadline {
+        if !is_bridge_alive(lock_path) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn run_restart(ctx: &CommandContext, name: Option<String>) -> Result<(), AppError> {
     let session = ctx.resolve_session(name.as_deref())?;
+    let store = SessionStore::new(ctx.paths.clone());
+    let lock_path = store
+        .load_sessions()?
+        .sessions
+        .get(&session)
+        .map(|r| r.bridge_lock_path.clone());
     let _ = send_session_request(
         &ctx.paths,
         &session,
@@ -217,7 +238,9 @@ async fn run_restart(ctx: &CommandContext, name: Option<String>) -> Result<(), A
         Some(&ctx.store_choice),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    if let Some(path) = lock_path {
+        wait_for_bridge_exit(Path::new(&path), Duration::from_secs(3)).await;
+    }
     // Trigger clean respawn with idempotent Status
     let res = send_session_request(
         &ctx.paths,
@@ -255,19 +278,12 @@ async fn run_close(
     let store = SessionStore::new(ctx.paths.clone());
     let targets: Vec<String> = if all {
         if !yes {
-            if !ctx.prompt_gate.allow_interactive() {
-                return Err(AppError::usage(
-                    "`session close --all` requires confirmation in non-interactive mode.",
-                    Some("Re-run with `--yes` to close all sessions.".into()),
-                ));
-            }
-            eprint!("Close all sessions? [y/N]: ");
-            let _ = io::stderr().flush();
-            let mut answer = String::new();
-            let _ = io::stdin().read_line(&mut answer);
-            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                return Err(AppError::cancelled("Aborted closing sessions."));
-            }
+            ctx.confirm_interactive(
+                "Close all sessions? [y/N]: ",
+                "`session close --all` requires confirmation in non-interactive mode.",
+                "Re-run with `--yes` to close all sessions.",
+                "Aborted closing sessions.",
+            )?;
         }
         store.load_sessions()?.sessions.keys().cloned().collect()
     } else {
@@ -276,11 +292,8 @@ async fn run_close(
 
     let mut closed = Vec::new();
     for s in targets {
-        let had_secrets = store
-            .load_sessions()?
-            .sessions
-            .get(&s)
-            .is_some_and(|r| r.has_session_secrets);
+        let existing = store.load_sessions()?.sessions.get(&s).cloned();
+        let had_secrets = existing.as_ref().is_some_and(|r| r.has_session_secrets);
         let _ = send_session_request(
             &ctx.paths,
             &s,
@@ -290,6 +303,9 @@ async fn run_close(
             Some(&ctx.store_choice),
         )
         .await;
+        if let Some(rec) = existing.as_ref() {
+            wait_for_bridge_exit(Path::new(&rec.bridge_lock_path), Duration::from_secs(2)).await;
+        }
         if had_secrets {
             let backend = build_credential_backend(ctx.paths.clone(), &ctx.store_choice);
             if let Err(err) = backend.delete_secret(&session_slot(&s)) {
@@ -325,6 +341,14 @@ pub fn effective_status(rec: &SessionRecord) -> &'static str {
     }
 }
 
+pub fn format_proxy_url(bind: &str) -> String {
+    if let Ok(spec) = parse_proxy_bind(bind) {
+        format!("http://{}/mcp", format_host_port(&spec.host, spec.port))
+    } else {
+        format!("http://{bind}/mcp")
+    }
+}
+
 pub fn format_target(spec: &SessionTargetSpec) -> (&'static str, String) {
     match spec {
         SessionTargetSpec::Http { url } => ("http", url.clone()),
@@ -335,5 +359,20 @@ pub fn format_target(spec: &SessionTargetSpec) -> (&'static str, String) {
                 ("stdio", format!("{command} {}", args.join(" ")))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_proxy_url;
+
+    #[test]
+    fn format_proxy_url_brackets_ipv6_hosts() {
+        assert_eq!(
+            format_proxy_url("127.0.0.1:8787"),
+            "http://127.0.0.1:8787/mcp"
+        );
+        assert_eq!(format_proxy_url("[::1]:8787"), "http://[::1]:8787/mcp");
+        assert_eq!(format_proxy_url("::1:8787"), "http://[::1]:8787/mcp");
     }
 }

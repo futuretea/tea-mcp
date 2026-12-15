@@ -333,7 +333,6 @@ mod tests {
 
     #[test]
     fn headless_missing_keychain_refuses_silent_fallback() {
-        let dir = TempDir::new().unwrap();
         let backend = KeychainBackend::with_simulated_unavailable("NoStorageAccess: no dbus");
         let err = backend
             .set_secret("auth:default", &RedactedSecret::new("tok_secret_123"))
@@ -345,7 +344,6 @@ mod tests {
                 .unwrap_or("")
                 .contains("TEA_MCP_CREDENTIAL_STORE=encrypted-file")
         );
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -360,7 +358,14 @@ mod tests {
             .set_secret("auth:work", &RedactedSecret::new("oauth_tok_super_secret"))
             .unwrap();
 
-        let raw_bytes = std::fs::read(paths.encrypted_credentials_file()).unwrap();
+        let vault_path = paths.encrypted_credentials_file();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "credentials.enc must enforce 0600 permissions");
+        }
+        let raw_bytes = std::fs::read(&vault_path).unwrap();
         let raw_str = String::from_utf8_lossy(&raw_bytes);
         assert!(!raw_str.contains("oauth_tok_super_secret"));
 
@@ -376,5 +381,80 @@ mod tests {
 
         backend.delete_secret("auth:work").unwrap();
         assert!(backend.get_secret("auth:work").unwrap().is_none());
+    }
+
+    #[test]
+    fn encrypted_file_key_file_roundtrip_and_missing_or_empty_key_file_errors() {
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf()));
+
+        let valid_key = dir.path().join("vault.key");
+        std::fs::write(&valid_key, b"random-key-material-32-bytes-ok!").unwrap();
+        let backend =
+            EncryptedFileBackend::new(paths.clone(), EncryptedKeySource::KeyFile(valid_key));
+        backend
+            .set_secret("auth:kf", &RedactedSecret::new("kf_secret_val"))
+            .unwrap();
+        let loaded = backend.get_secret("auth:kf").unwrap().unwrap();
+        assert_eq!(loaded.expose(), "kf_secret_val");
+
+        let missing = EncryptedFileBackend::new(
+            paths.clone(),
+            EncryptedKeySource::KeyFile(dir.path().join("does-not-exist.key")),
+        );
+        assert_eq!(missing.get_secret("auth:kf").unwrap_err().exit.as_u8(), 4);
+
+        let empty_key = dir.path().join("empty.key");
+        std::fs::write(&empty_key, b"").unwrap();
+        let empty_backend =
+            EncryptedFileBackend::new(paths, EncryptedKeySource::KeyFile(empty_key));
+        assert_eq!(
+            empty_backend
+                .get_secret("auth:kf")
+                .unwrap_err()
+                .exit
+                .as_u8(),
+            4
+        );
+    }
+
+    #[test]
+    fn encrypted_file_vault_rejects_bad_version_bad_kdf_and_tampered_ciphertext() {
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf()));
+        let backend = EncryptedFileBackend::new(
+            paths.clone(),
+            EncryptedKeySource::Passphrase(RedactedSecret::new("header-check-pass")),
+        );
+        backend
+            .set_secret("auth:hdr", &RedactedSecret::new("secret-hdr"))
+            .unwrap();
+
+        let vault_path = paths.encrypted_credentials_file();
+        let orig_bytes = std::fs::read(&vault_path).unwrap();
+        let orig_val: serde_json::Value = serde_json::from_slice(&orig_bytes).unwrap();
+
+        // Unsupported version
+        let mut bad_ver = orig_val.clone();
+        bad_ver["version"] = serde_json::json!(2);
+        std::fs::write(&vault_path, serde_json::to_vec(&bad_ver).unwrap()).unwrap();
+        assert_eq!(backend.get_secret("auth:hdr").unwrap_err().exit.as_u8(), 4);
+
+        // Unsupported KDF
+        let mut bad_kdf = orig_val.clone();
+        bad_kdf["kdf"] = serde_json::json!("plaintext");
+        std::fs::write(&vault_path, serde_json::to_vec(&bad_kdf).unwrap()).unwrap();
+        assert_eq!(backend.get_secret("auth:hdr").unwrap_err().exit.as_u8(), 4);
+
+        // Tampered ciphertext (flip one byte)
+        let mut tampered = orig_val;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut ct = b64
+            .decode(tampered["ciphertext_b64"].as_str().unwrap())
+            .unwrap();
+        ct[0] ^= 0xFF;
+        tampered["ciphertext_b64"] = serde_json::json!(b64.encode(ct));
+        std::fs::write(&vault_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert_eq!(backend.get_secret("auth:hdr").unwrap_err().exit.as_u8(), 4);
     }
 }

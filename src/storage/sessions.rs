@@ -108,6 +108,26 @@ impl SessionStore {
         }
     }
 
+    fn update_json_file<T, F, R>(
+        &self,
+        lock_path: &Path,
+        data_path: &Path,
+        label: &str,
+        f: F,
+    ) -> Result<R, AppError>
+    where
+        T: for<'de> Deserialize<'de> + Serialize + Default,
+        F: FnOnce(&mut T) -> Result<R, AppError>,
+    {
+        let _lock = acquire_exclusive_lock(lock_path)?;
+        let mut reg: T = Self::read_json_or_default(data_path)?;
+        let out = f(&mut reg)?;
+        let bytes = serde_json::to_vec_pretty(&reg)
+            .map_err(|e| AppError::server(format!("Failed to serialize {label}: {e}"), None))?;
+        atomic_write_bytes(data_path, &bytes, false)?;
+        Ok(out)
+    }
+
     pub fn load_sessions(&self) -> Result<SessionsRegistry, AppError> {
         let _lock = acquire_exclusive_lock(&self.paths.sessions_lock_file())?;
         Self::read_json_or_default(&self.paths.sessions_file())
@@ -117,13 +137,12 @@ impl SessionStore {
     where
         F: FnOnce(&mut SessionsRegistry) -> Result<R, AppError>,
     {
-        let _lock = acquire_exclusive_lock(&self.paths.sessions_lock_file())?;
-        let mut reg: SessionsRegistry = Self::read_json_or_default(&self.paths.sessions_file())?;
-        let out = f(&mut reg)?;
-        let bytes = serde_json::to_vec_pretty(&reg)
-            .map_err(|e| AppError::server(format!("Failed to serialize sessions: {e}"), None))?;
-        atomic_write_bytes(&self.paths.sessions_file(), &bytes, false)?;
-        Ok(out)
+        self.update_json_file(
+            &self.paths.sessions_lock_file(),
+            &self.paths.sessions_file(),
+            "sessions",
+            f,
+        )
     }
 
     pub fn load_profiles(&self) -> Result<ProfilesRegistry, AppError> {
@@ -135,13 +154,12 @@ impl SessionStore {
     where
         F: FnOnce(&mut ProfilesRegistry) -> Result<R, AppError>,
     {
-        let _lock = acquire_exclusive_lock(&self.paths.profiles_lock_file())?;
-        let mut reg: ProfilesRegistry = Self::read_json_or_default(&self.paths.profiles_file())?;
-        let out = f(&mut reg)?;
-        let bytes = serde_json::to_vec_pretty(&reg)
-            .map_err(|e| AppError::server(format!("Failed to serialize profiles: {e}"), None))?;
-        atomic_write_bytes(&self.paths.profiles_file(), &bytes, false)?;
-        Ok(out)
+        self.update_json_file(
+            &self.paths.profiles_lock_file(),
+            &self.paths.profiles_file(),
+            "profiles",
+            f,
+        )
     }
 }
 

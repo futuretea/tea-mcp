@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use common::{cleanup_sessions, run_cli, spawn_mcp_server, spawn_oauth_mcp_server};
+use common::{
+    cleanup_sessions, force_kill_bridge_and_wait, run_cli, spawn_mcp_server, spawn_oauth_mcp_server,
+};
 use serde_json::Value;
 use tea_mcp::paths::AppPaths;
-use tea_mcp::storage::sessions::SessionStore;
+use tea_mcp::storage::sessions::{SessionStore, is_bridge_alive};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -179,27 +181,15 @@ async fn s3_crashed_bridge_auto_respawns_with_session_secrets_and_recovers() {
 
     let paths = AppPaths::resolve(Some(home.path().to_path_buf()));
     let store = SessionStore::new(paths.clone());
-    let pid = store
+    let rec = store
         .load_sessions()
         .unwrap()
         .sessions
         .get("demo")
         .unwrap()
-        .bridge_pid
-        .expect("bridge pid recorded");
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .status();
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+        .clone();
+    let pid = rec.bridge_pid.expect("bridge pid recorded");
+    force_kill_bridge_and_wait(pid, std::path::Path::new(&rec.bridge_lock_path)).await;
 
     let recovered = run_cli(
         home.path(),
@@ -360,9 +350,10 @@ async fn s5_headless_missing_keychain_refuses_silent_plaintext_fallback() {
     assert_eq!(out.status.code(), Some(4));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("TEA_MCP_CREDENTIAL_STORE=encrypted-file"));
-    assert!(
-        !home.path().join("credentials.enc").exists(),
-        "no credential file may be created on refusal"
+    assert_eq!(
+        std::fs::read_dir(home.path()).unwrap().count(),
+        0,
+        "no files may be created in TEA_MCP_HOME on keychain refusal"
     );
 }
 
@@ -843,6 +834,23 @@ async fn s10_non_tty_no_color_iso8601_and_grep_exit_5() {
     let nomatch = run_cli(home.path(), None, &["grep", "nomatch-xyz-999"], &[], None).await;
     assert_eq!(nomatch.status.code(), Some(5));
 
+    let nomatch_json = run_cli(
+        home.path(),
+        None,
+        &["grep", "nomatch-xyz-999", "--json"],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(nomatch_json.status.code(), Some(5));
+    assert!(
+        nomatch_json.stderr.is_empty(),
+        "zero-match grep --json must leave stderr empty: {}",
+        String::from_utf8_lossy(&nomatch_json.stderr)
+    );
+    let parsed_nomatch: Value = serde_json::from_slice(&nomatch_json.stdout).unwrap();
+    assert_eq!(parsed_nomatch, serde_json::json!([]));
+
     cleanup_sessions(home.path(), &[]).await;
 }
 
@@ -1172,6 +1180,316 @@ async fn f3_f4_f6_stdin_key_dash_insecure_stderr_warning_and_logs_since() {
     assert_eq!(recent_since.status.code(), Some(0));
     let recent_arr: Value = serde_json::from_slice(&recent_since.stdout).unwrap();
     assert!(!recent_arr.as_array().unwrap().is_empty());
+
+    cleanup_sessions(home.path(), &[]).await;
+}
+
+#[tokio::test]
+async fn dead_bridge_refuses_non_idempotent_tool_call_without_respawn() {
+    let srv = spawn_mcp_server(true, None, None).await;
+    let home = TempDir::new().unwrap();
+
+    let conn = run_cli(
+        home.path(),
+        None,
+        &["session", "connect", &srv.url, "--name", "demo"],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(conn.status.code(), Some(0));
+
+    let paths = AppPaths::resolve(Some(home.path().to_path_buf()));
+    let store = SessionStore::new(paths);
+    let rec = store
+        .load_sessions()
+        .unwrap()
+        .sessions
+        .get("demo")
+        .unwrap()
+        .clone();
+    let pid = rec.bridge_pid.expect("bridge pid recorded");
+    force_kill_bridge_and_wait(pid, std::path::Path::new(&rec.bridge_lock_path)).await;
+
+    let call = run_cli(
+        home.path(),
+        None,
+        &[
+            "tool",
+            "call",
+            "-s",
+            "demo",
+            "create-item",
+            "name:=foo",
+            "--json",
+        ],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(call.status.code(), Some(3));
+    assert!(
+        call.stdout.is_empty(),
+        "stdout must be empty on bridge_down"
+    );
+    let err_json: Value = serde_json::from_slice(&call.stderr).unwrap();
+    assert_eq!(err_json["error"]["code"], 3);
+    assert_eq!(err_json["error"]["category"], "bridge_down");
+    assert_eq!(err_json["error"]["retryable"], false);
+    assert_eq!(
+        srv.create_item_calls.load(Ordering::SeqCst),
+        0,
+        "non-idempotent call against dead bridge must never respawn or call upstream"
+    );
+    let after = store
+        .load_sessions()
+        .unwrap()
+        .sessions
+        .get("demo")
+        .unwrap()
+        .clone();
+    assert_eq!(after.instance_id, rec.instance_id);
+    assert!(!is_bridge_alive(std::path::Path::new(
+        &after.bridge_lock_path
+    )));
+
+    cleanup_sessions(home.path(), &[]).await;
+}
+
+#[tokio::test]
+async fn json_stdout_remote_tool_is_error_exits_2_and_close_all_requires_yes() {
+    let srv = spawn_mcp_server(true, None, None).await;
+    let home = TempDir::new().unwrap();
+
+    let conn = run_cli(
+        home.path(),
+        None,
+        &["session", "connect", &srv.url, "--name", "demo"],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(conn.status.code(), Some(0));
+
+    // Remote isError=true returns exit 2 with projected JSON on stdout and empty stderr.
+    let soft = run_cli(
+        home.path(),
+        None,
+        &["tool", "call", "-s", "demo", "soft-error", "--json"],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(soft.status.code(), Some(2));
+    assert!(
+        soft.stderr.is_empty(),
+        "remote isError=true --json must leave stderr empty: {}",
+        String::from_utf8_lossy(&soft.stderr)
+    );
+    let soft_json: Value = serde_json::from_slice(&soft.stdout).unwrap();
+    assert_eq!(soft_json["isError"], true);
+    assert!(
+        serde_json::to_string(&soft_json)
+            .unwrap()
+            .contains("domain tool failure")
+    );
+
+    // Non-interactive `session close --all` without `--yes` must fail with exit 1 and preserve live session.
+    let refused = run_cli(home.path(), None, &["session", "close", "--all"], &[], None).await;
+    assert_eq!(refused.status.code(), Some(1));
+    let listed = run_cli(home.path(), None, &["session", "list", "--json"], &[], None).await;
+    assert_eq!(listed.status.code(), Some(0));
+    let rows: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["name"], "demo");
+    assert_eq!(rows[0]["status"], "live");
+
+    cleanup_sessions(home.path(), &[]).await;
+}
+
+#[tokio::test]
+async fn proxy_token_validation_and_session_restart_lifecycle() {
+    let srv = spawn_mcp_server(true, None, None).await;
+    let home = TempDir::new().unwrap();
+
+    // 1. Without --proxy, TEA_MCP_PROXY_BEARER_TOKEN must be ignored (no keychain touch on headless).
+    let no_proxy = run_cli(
+        home.path(),
+        None,
+        &["session", "connect", &srv.url, "--name", "plain", "--json"],
+        &[
+            ("TEA_MCP_PROXY_BEARER_TOKEN", "unrelated-shell-token"),
+            ("TEA_MCP_FORCE_KEYCHAIN_UNAVAILABLE", "1"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        no_proxy.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&no_proxy.stderr)
+    );
+    let paths = AppPaths::resolve(Some(home.path().to_path_buf()));
+    let store = SessionStore::new(paths);
+    let plain_rec = store
+        .load_sessions()
+        .unwrap()
+        .sessions
+        .get("plain")
+        .unwrap()
+        .clone();
+    assert!(!plain_rec.proxy_auth_required);
+    assert!(!plain_rec.has_session_secrets);
+
+    // 2. --proxy-bearer-token-stdin without --proxy must return exit 1 (usage).
+    let bad_flag = run_cli(
+        home.path(),
+        None,
+        &[
+            "session",
+            "connect",
+            &srv.url,
+            "--name",
+            "bad-flag",
+            "--proxy-bearer-token-stdin",
+        ],
+        &[],
+        Some("tok\n"),
+    )
+    .await;
+    assert_eq!(bad_flag.status.code(), Some(1));
+
+    // 3. Whitespace-only proxy token via env OR stdin must fail closed with exit 4 even on 127.0.0.1.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let blank_env = run_cli(
+        home.path(),
+        None,
+        &[
+            "session",
+            "connect",
+            &srv.url,
+            "--name",
+            "blank-env",
+            "--proxy",
+            &format!("127.0.0.1:{port}"),
+        ],
+        &[("TEA_MCP_PROXY_BEARER_TOKEN", "   ")],
+        None,
+    )
+    .await;
+    assert_eq!(blank_env.status.code(), Some(4));
+
+    let blank_stdin = run_cli(
+        home.path(),
+        None,
+        &[
+            "session",
+            "connect",
+            &srv.url,
+            "--name",
+            "blank-stdin",
+            "--proxy",
+            &format!("127.0.0.1:{port}"),
+            "--proxy-bearer-token-stdin",
+        ],
+        &[],
+        Some("   \n"),
+    )
+    .await;
+    assert_eq!(blank_stdin.status.code(), Some(4));
+
+    // 4. session restart waits for old bridge exit and rotates instance_id cleanly.
+    let old_instance = plain_rec.instance_id.clone();
+    let restarted = run_cli(
+        home.path(),
+        None,
+        &["session", "restart", "plain", "--json"],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        restarted.status.code(),
+        Some(0),
+        "restart stderr: {}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    let restart_json: Value = serde_json::from_slice(&restarted.stdout).unwrap();
+    assert_ne!(
+        restart_json["instanceId"].as_str(),
+        Some(old_instance.as_str()),
+        "session restart must spawn a fresh bridge instance"
+    );
+
+    cleanup_sessions(home.path(), &[]).await;
+}
+
+#[tokio::test]
+async fn session_show_reports_live_after_crashed_bridge_auto_recovery() {
+    let srv = spawn_mcp_server(true, None, None).await;
+    let home = TempDir::new().unwrap();
+
+    let conn = run_cli(
+        home.path(),
+        None,
+        &["session", "connect", &srv.url, "--name", "show-recover"],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        conn.status.code(),
+        Some(0),
+        "connect stderr: {}",
+        String::from_utf8_lossy(&conn.stderr)
+    );
+
+    let paths = AppPaths::resolve(Some(home.path().to_path_buf()));
+    let store = SessionStore::new(paths);
+    let rec = store
+        .load_sessions()
+        .unwrap()
+        .sessions
+        .get("show-recover")
+        .unwrap()
+        .clone();
+    let pid = rec.bridge_pid.expect("bridge pid recorded");
+    force_kill_bridge_and_wait(pid, std::path::Path::new(&rec.bridge_lock_path)).await;
+
+    let shown = run_cli(
+        home.path(),
+        None,
+        &["session", "show", "show-recover", "--json"],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        shown.status.code(),
+        Some(0),
+        "show stderr: {}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&shown.stderr);
+    assert!(
+        stderr.contains("Recovered crashed bridge"),
+        "expected recovery notice on stderr, got: {stderr}"
+    );
+    let data: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(
+        data["status"].as_str(),
+        Some("live"),
+        "session show must report status=live after auto-recovering crashed bridge, got: {data}"
+    );
+    assert!(
+        data["serverInfo"].is_object(),
+        "session show must include live serverInfo after recovery, got: {data}"
+    );
 
     cleanup_sessions(home.path(), &[]).await;
 }

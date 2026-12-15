@@ -69,7 +69,9 @@ pub(crate) fn spawn_notification_loop(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(notif) = notify_rx.recv().await {
-            let _ = proxy_notif_tx.send(notif.clone());
+            if !matches!(notif, McpNotification::LogMessage { .. }) {
+                let _ = proxy_notif_tx.send(notif.clone());
+            }
             handle_upstream_notification(&state, notif).await;
         }
     })

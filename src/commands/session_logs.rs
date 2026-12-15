@@ -19,20 +19,22 @@ pub fn parse_since_cutoff(raw: &str) -> Result<DateTime<Utc>, AppError> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Ok(dt.with_timezone(&Utc));
     }
-    if trimmed.len() >= 2 {
-        let (num_part, unit) = trimmed.split_at(trimmed.len() - 1);
-        if let Ok(n) = num_part.parse::<i64>()
+    let mut chars = trimmed.chars();
+    if let Some(unit) = chars.next_back() {
+        let num_part = chars.as_str();
+        if !num_part.is_empty()
+            && let Ok(n) = num_part.parse::<i64>()
             && n >= 0
         {
             let delta = match unit {
-                "s" | "S" => Some(ChronoDuration::seconds(n)),
-                "m" | "M" => Some(ChronoDuration::minutes(n)),
-                "h" | "H" => Some(ChronoDuration::hours(n)),
-                "d" | "D" => Some(ChronoDuration::days(n)),
+                's' | 'S' => ChronoDuration::try_seconds(n),
+                'm' | 'M' => ChronoDuration::try_minutes(n),
+                'h' | 'H' => ChronoDuration::try_hours(n),
+                'd' | 'D' => ChronoDuration::try_days(n),
                 _ => None,
             };
-            if let Some(d) = delta {
-                return Ok(Utc::now() - d);
+            if let Some(cutoff) = delta.and_then(|d| Utc::now().checked_sub_signed(d)) {
+                return Ok(cutoff);
             }
         }
     }
@@ -132,6 +134,18 @@ mod tests {
         assert!(parse_since_cutoff("1d").is_ok());
         let err = parse_since_cutoff("not-a-time").unwrap_err();
         assert_eq!(err.exit.as_u8(), 1);
+    }
+
+    #[test]
+    fn parse_since_cutoff_rejects_multibyte_utf8_and_overflow_without_panicking() {
+        for bad in ["5分", "é", "9999999999999999d", "1000000000d", "-5m"] {
+            let err = parse_since_cutoff(bad).unwrap_err();
+            assert_eq!(
+                err.exit.as_u8(),
+                1,
+                "`{bad}` must fail with usage exit code 1"
+            );
+        }
     }
 
     #[test]

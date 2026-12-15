@@ -1,5 +1,5 @@
 use crate::error::RedactedSecret;
-use crate::mcp::push_secret_variants;
+use crate::mcp::register_secret_in_sink;
 use crate::paths::AppPaths;
 use crate::storage::acquire_exclusive_lock;
 use crate::storage::credentials::{CredentialBackend, auth_slot};
@@ -47,17 +47,9 @@ impl ProfileCredentialStore {
         let Ok(val) = serde_json::to_value(resp) else {
             return;
         };
-        if let Ok(mut guard) = sink.write() {
-            for field in ["access_token", "refresh_token"] {
-                if let Some(tok) = val.get(field).and_then(|v| v.as_str()) {
-                    let mut variants = Vec::new();
-                    push_secret_variants(&mut variants, tok);
-                    for v in variants {
-                        if !guard.contains(&v) {
-                            guard.push(v);
-                        }
-                    }
-                }
+        for field in ["access_token", "refresh_token"] {
+            if let Some(tok) = val.get(field).and_then(|v| v.as_str()) {
+                register_secret_in_sink(sink, tok);
             }
         }
     }
@@ -170,10 +162,39 @@ mod tests {
             paths.clone(),
             EncryptedKeySource::Passphrase(RedactedSecret::new("test-pass")),
         ));
-        let store = ProfileCredentialStore::new("https://mcp.example.com#default", paths, backend);
+        let store = Arc::new(ProfileCredentialStore::new(
+            "https://mcp.example.com#default",
+            paths.clone(),
+            Arc::clone(&backend),
+        ));
+        let other_store =
+            ProfileCredentialStore::new("https://mcp.example.com#other", paths, backend);
 
         let guard = store.acquire_refresh_guard().await.unwrap();
         assert!(guard.is_some());
+
+        // Distinct profile_key must NOT be blocked by the first profile's lock.
+        let other_guard = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            other_store.acquire_refresh_guard(),
+        )
+        .await
+        .expect("distinct profile lock must not block")
+        .unwrap();
+        drop(other_guard);
+
+        // Concurrent contender on the SAME profile_key MUST block until guard is released.
+        let contender_store = Arc::clone(&store);
+        let mut contender = tokio::spawn(async move {
+            let g = contender_store.acquire_refresh_guard().await.unwrap();
+            assert!(g.is_some());
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), &mut contender)
+                .await
+                .is_err(),
+            "second acquirer on same profile_key must block while first guard is held"
+        );
 
         let old_creds = make_creds("tok-old", "ref-old");
         let new_creds = make_creds("tok-new", "ref-new");
@@ -190,6 +211,11 @@ mod tests {
         // Matching rejection for current new_creds MUST clear stored credentials.
         store.on_refresh_token_rejected(&new_creds).await.unwrap();
         assert!(store.load().await.unwrap().is_none());
+
         drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(2), contender)
+            .await
+            .expect("second acquirer must complete after first guard drops")
+            .unwrap();
     }
 }

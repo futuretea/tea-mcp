@@ -108,6 +108,11 @@ impl ServerHandler for E2eMcpServer {
                 Arc::new(item_schema),
             ),
             Tool::new("boom", "Returns upstream error", Arc::new(Map::new())),
+            Tool::new(
+                "soft-error",
+                "Returns remote MCP tool result with isError=true",
+                Arc::new(Map::new()),
+            ),
         ]))
     }
 
@@ -137,6 +142,9 @@ impl ServerHandler for E2eMcpServer {
                     None => "Upstream 500 boom".into(),
                 };
                 Err(McpError::internal_error(msg, None))
+            }
+            "soft-error" => {
+                Ok(CallToolResult::error(vec![ContentBlock::text("domain tool failure")]).into())
             }
             other => Err(McpError::invalid_params(
                 format!("unknown tool {other}"),
@@ -274,6 +282,7 @@ pub struct SpawnedMcp {
     pub url: String,
     pub resource_body: Arc<RwLock<String>>,
     pub updates: broadcast::Sender<String>,
+    pub create_item_calls: Arc<AtomicUsize>,
 }
 
 pub async fn spawn_mcp_server(
@@ -323,6 +332,7 @@ pub async fn spawn_mcp_server(
         url: format!("http://127.0.0.1:{}/mcp", addr.port()),
         resource_body,
         updates,
+        create_item_calls,
     }
 }
 
@@ -503,4 +513,36 @@ pub async fn cleanup_sessions(home: &Path, envs: &[(&str, &str)]) {
         None,
     )
     .await;
+}
+
+pub async fn force_kill_bridge_and_wait(pid: u32, lock_path: &Path) {
+    #[cfg(unix)]
+    {
+        let status = tokio::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .await
+            .expect("spawn kill");
+        assert!(status.success(), "kill -9 {pid} failed: {status}");
+    }
+    #[cfg(windows)]
+    {
+        let status = tokio::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .status()
+            .await
+            .expect("spawn taskkill");
+        assert!(status.success(), "taskkill /F /PID {pid} failed: {status}");
+    }
+    for _ in 0..60 {
+        if !tea_mcp::storage::sessions::is_bridge_alive(lock_path) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !tea_mcp::storage::sessions::is_bridge_alive(lock_path),
+        "bridge pid {pid} lock `{}` remained held after kill",
+        lock_path.display()
+    );
 }

@@ -8,7 +8,7 @@ mod session_connect;
 pub mod session_logs;
 pub mod tool;
 
-use std::io::{IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -103,6 +103,29 @@ impl CommandContext {
         for notice in notices {
             eprintln!("{notice}");
         }
+    }
+
+    pub fn confirm_interactive(
+        &self,
+        prompt: &str,
+        non_interactive_msg: &str,
+        non_interactive_hint: &str,
+        cancelled_msg: &str,
+    ) -> Result<(), AppError> {
+        if !self.prompt_gate.allow_interactive() {
+            return Err(AppError::usage(
+                non_interactive_msg,
+                Some(non_interactive_hint.into()),
+            ));
+        }
+        eprint!("{prompt}");
+        let _ = io::stderr().flush();
+        let mut answer = String::new();
+        let _ = io::stdin().read_line(&mut answer);
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(AppError::cancelled(cancelled_msg));
+        }
+        Ok(())
     }
 }
 
