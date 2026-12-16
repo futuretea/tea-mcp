@@ -1,0 +1,44 @@
+{
+  "name": "@futuretea/tea-mcp",
+  "version": "0.1.0",
+  "description": "Universal cross-platform MCP CLI client for AI agents and developers.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/futuretea/tea-mcp.git"
+  },
+  "homepage": "https://github.com/futuretea/tea-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/futuretea/tea-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "cli",
+    "ai",
+    "agent",
+    "rmcp",
+    "rust"
+  ],
+  "bin": {
+    "tea-mcp": "bin/tea-mcp.js"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "optionalDependencies": {
+    "@futuretea/tea-mcp-darwin-arm64": "0.1.0",
+    "@futuretea/tea-mcp-darwin-x64": "0.1.0",
+    "@futuretea/tea-mcp-linux-x64-gnu": "0.1.0",
+    "@futuretea/tea-mcp-linux-arm64-gnu": "0.1.0",
+    "@futuretea/tea-mcp-win32-x64-msvc": "0.1.0"
+  }
+}

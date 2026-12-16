@@ -23,13 +23,18 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Verify Cargo.toml version and tag alignment
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Verify Cargo.toml, npm package versions, and release credentials
         id: meta
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -38,6 +43,8 @@ jobs:
             echo "Error: Cargo.toml version '$crate_version' is not valid semver." >&2
             exit 1
           fi
+
+          node scripts/stage-npm-packages.mjs --check-only --version "$crate_version"
 
           is_prerelease="false"
           if [[ "$crate_version" == *-* ]]; then
@@ -52,6 +59,10 @@ jobs:
             expected_tag="v${crate_version}"
             if [[ "$REF_NAME" != "$expected_tag" ]]; then
               echo "Error: tag '$REF_NAME' does not match Cargo.toml version '$expected_tag'." >&2
+              exit 1
+            fi
+            if [[ -z "$NPM_TOKEN" ]]; then
+              echo "Error: NPM_TOKEN secret is not configured; aborting before build/release." >&2
               exit 1
             fi
             release_tag="$REF_NAME"
@@ -74,14 +85,19 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
+            bin: tea-mcp
           - target: x86_64-apple-darwin
             os: macos-15-intel
+            bin: tea-mcp
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
+            bin: tea-mcp
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            bin: tea-mcp
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+            bin: tea-mcp.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -121,9 +137,11 @@ jobs:
           fi
 
           stage_dir="tea-mcp-${RELEASE_TAG}-${TARGET}"
-          mkdir -p "dist/${stage_dir}" out
+          mkdir -p "dist/${stage_dir}" "dist/bin/${TARGET}" out
           cp "$bin" LICENSE README.md "dist/${stage_dir}/"
           chmod 0755 "dist/${stage_dir}/tea-mcp"
+          cp "$bin" "dist/bin/${TARGET}/tea-mcp"
+          chmod 0755 "dist/bin/${TARGET}/tea-mcp"
           tar -czf "out/${stage_dir}.tar.gz" -C dist "$stage_dir"
           ls -lh "out/${stage_dir}.tar.gz"
 
@@ -159,8 +177,10 @@ jobs:
 
           $stageDir = "tea-mcp-$($env:RELEASE_TAG)-$($env:TARGET)"
           $stagePath = Join-Path "dist" $stageDir
-          New-Item -ItemType Directory -Force -Path $stagePath, "out" | Out-Null
+          $rawBinDir = Join-Path "dist\bin" $env:TARGET
+          New-Item -ItemType Directory -Force -Path $stagePath, $rawBinDir, "out" | Out-Null
           Copy-Item $bin, "LICENSE", "README.md" -Destination $stagePath
+          Copy-Item $bin -Destination (Join-Path $rawBinDir "tea-mcp.exe")
 
           $archivePath = Join-Path "out" "${stageDir}.zip"
           Compress-Archive -Path $stagePath -DestinationPath $archivePath -Force
@@ -170,6 +190,14 @@ jobs:
         with:
           name: build-${{ matrix.target }}
           path: out/*
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/bin/${{ matrix.target }}/${{ matrix.bin }}
           overwrite: true
           if-no-files-found: error
           retention-days: 7
@@ -249,3 +277,117 @@ jobs:
           fi
 
           gh release create "${args[@]}"
+
+  publish-npm:
+    name: Publish npm Packages
+    needs: [validate, build, publish]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.build.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.publish.result == 'success') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bin-aarch64-apple-darwin
+          path: dist/artifacts/aarch64-apple-darwin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bin-x86_64-apple-darwin
+          path: dist/artifacts/x86_64-apple-darwin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bin-x86_64-unknown-linux-gnu
+          path: dist/artifacts/x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bin-aarch64-unknown-linux-gnu
+          path: dist/artifacts/aarch64-unknown-linux-gnu
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bin-x86_64-pc-windows-msvc
+          path: dist/artifacts/x86_64-pc-windows-msvc
+
+      - name: Stage npm platform & wrapper packages
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.crate_version }}
+        run: |
+          set -euo pipefail
+          node scripts/stage-npm-packages.mjs \
+            --version "$VERSION" \
+            --artifacts-dir dist/artifacts \
+            --out-dir dist/npm
+
+      - name: Dry-run pack & launcher smoke test
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.crate_version }}
+        run: |
+          set -euo pipefail
+          for dir in \
+            dist/npm/tea-mcp-darwin-arm64 \
+            dist/npm/tea-mcp-darwin-x64 \
+            dist/npm/tea-mcp-linux-x64-gnu \
+            dist/npm/tea-mcp-linux-arm64-gnu \
+            dist/npm/tea-mcp-win32-x64-msvc \
+            dist/npm/tea-mcp; do
+            echo "=== npm pack --dry-run: $dir ==="
+            (cd "$dir" && npm pack --dry-run)
+          done
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cp -R dist/npm/tea-mcp "$smoke_dir/tea-mcp"
+          mkdir -p "$smoke_dir/tea-mcp/node_modules/@futuretea"
+          cp -R dist/npm/tea-mcp-linux-x64-gnu "$smoke_dir/tea-mcp/node_modules/@futuretea/tea-mcp-linux-x64-gnu"
+          version_out="$(node "$smoke_dir/tea-mcp/bin/tea-mcp.js" --version)"
+          echo "npm launcher --version: $version_out"
+          if [[ "$version_out" != *"tea-mcp ${VERSION}"* ]]; then
+            echo "Error: unexpected npm launcher --version output: $version_out" >&2
+            exit 1
+          fi
+          skill_out="$(node "$smoke_dir/tea-mcp/bin/tea-mcp.js" help --skill)"
+          if [[ -z "$skill_out" ]]; then
+            echo "Error: npm launcher 'help --skill' returned empty output" >&2
+            exit 1
+          fi
+
+      - name: Publish platform packages then @futuretea/tea-mcp
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            echo "Error: NPM_TOKEN secret is not configured; cannot publish @futuretea/tea-mcp." >&2
+            exit 1
+          fi
+          publish_args=(--access public)
+          if [[ "$REPO_PRIVATE" != "true" ]]; then
+            publish_args+=(--provenance)
+          fi
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            publish_args+=(--tag next)
+          fi
+          for dir in \
+            dist/npm/tea-mcp-darwin-arm64 \
+            dist/npm/tea-mcp-darwin-x64 \
+            dist/npm/tea-mcp-linux-x64-gnu \
+            dist/npm/tea-mcp-linux-arm64-gnu \
+            dist/npm/tea-mcp-win32-x64-msvc; do
+            echo "Publishing $dir ..."
+            (cd "$dir" && npm publish "${publish_args[@]}")
+          done
+          echo "Publishing dist/npm/tea-mcp ..."
+          (cd dist/npm/tea-mcp && npm publish "${publish_args[@]}")

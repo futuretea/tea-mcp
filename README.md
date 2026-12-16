@@ -12,6 +12,24 @@ Cross-platform Rust CLI client for the Model Context Protocol (MCP), built on th
 
 ## Installation
 
+### npm / pnpm (Recommended)
+
+Prebuilt native binaries are distributed via platform-specific `optionalDependencies` with **zero `postinstall` scripts**:
+
+```bash
+# Run directly without installing
+npx @futuretea/tea-mcp help --skill
+
+# Install globally
+npm install -g @futuretea/tea-mcp
+
+# Or add as a version-locked devDependency
+pnpm add -D @futuretea/tea-mcp
+pnpm exec tea-mcp --version
+```
+
+Supported prebuilt platforms: `darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc`.
+
 ### Prebuilt Binaries (GitHub Releases)
 
 Download the archive for your platform from [GitHub Releases](https://github.com/futuretea/tea-mcp/releases):

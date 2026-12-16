@@ -76,3 +76,35 @@ jobs:
             cargo test --test e2e_cli s5_headless_missing_keychain_refuses_silent_plaintext_fallback
             cargo test --test e2e_cli s6_encrypted_file_oauth_login_and_concurrent_refresh
           '
+
+  npm-packaging:
+    name: npm Packaging & Launcher Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Verify Cargo.toml and npm package versions match
+        run: node scripts/stage-npm-packages.mjs --check-only
+
+      - name: Build binary and smoke-test npm staging & launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --bin tea-mcp
+          mkdir -p dist/ci-artifacts/x86_64-unknown-linux-gnu
+          cp target/debug/tea-mcp dist/ci-artifacts/x86_64-unknown-linux-gnu/tea-mcp
+          node scripts/stage-npm-packages.mjs \
+            --artifacts-dir dist/ci-artifacts \
+            --out-dir dist/npm \
+            --only linux-x64-gnu
+          (cd dist/npm/tea-mcp-linux-x64-gnu && npm pack --dry-run)
+          (cd dist/npm/tea-mcp && npm pack --dry-run)
+          mkdir -p dist/npm/tea-mcp/node_modules/@futuretea
+          cp -R dist/npm/tea-mcp-linux-x64-gnu dist/npm/tea-mcp/node_modules/@futuretea/tea-mcp-linux-x64-gnu
+          node dist/npm/tea-mcp/bin/tea-mcp.js --version
+          node dist/npm/tea-mcp/bin/tea-mcp.js help --skill >/dev/null
