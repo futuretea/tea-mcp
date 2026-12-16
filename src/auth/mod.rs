@@ -92,7 +92,7 @@ async fn new_auth_manager(
     server_url: &str,
     insecure: bool,
 ) -> Result<AuthorizationManager, AppError> {
-    let mut mgr = AuthorizationManager::new(server_url)
+    let mut mgr = AuthorizationManager::new_allowing_private_addresses(server_url)
         .await
         .map_err(|e| AppError::auth(format!("Failed to initialize OAuth manager: {e}"), None))?;
 

@@ -161,8 +161,31 @@ fn validate_authorization_url_rejects_disallowed_schemes_and_non_loopback_http()
     }
 }
 
+async fn attempt_dcr_registration(
+    server_url: &str,
+    registration_endpoint: &str,
+    timeout: std::time::Duration,
+) -> Result<
+    Result<rmcp::transport::auth::OAuthClientConfig, rmcp::transport::auth::AuthError>,
+    tokio::time::error::Elapsed,
+> {
+    let mut mgr = new_auth_manager(server_url, false).await.unwrap();
+    let mut meta = AuthorizationMetadata::default();
+    meta.authorization_endpoint = "https://auth.corp.invalid/authorize".into();
+    meta.token_endpoint = "https://auth.corp.invalid/token".into();
+    meta.registration_endpoint = Some(registration_endpoint.to_string());
+    meta.response_types_supported = Some(vec!["code".into()]);
+    meta.code_challenge_methods_supported = Some(vec!["S256".into()]);
+    mgr.set_metadata(meta);
+    tokio::time::timeout(
+        timeout,
+        mgr.register_client("tea-mcp", "http://127.0.0.1:8080/callback", &[]),
+    )
+    .await
+}
+
 #[tokio::test]
-async fn runtime_auth_manager_blocks_private_rfc1918_metadata_for_public_server() {
+async fn runtime_auth_manager_blocks_loopback_and_link_local_for_non_loopback_server() {
     use axum::routing::get;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -171,38 +194,107 @@ async fn runtime_auth_manager_blocks_private_rfc1918_metadata_for_public_server(
     let hits_srv = Arc::clone(&hits);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = Router::new().route(
-        "/.well-known/oauth-protected-resource",
-        get(move || {
-            let h = Arc::clone(&hits_srv);
-            async move {
-                h.fetch_add(1, Ordering::SeqCst);
-                Json(serde_json::json!({
-                    "resource": "https://mcp.example.com",
-                    "authorization_servers": [format!("http://{addr}")]
-                }))
-            }
-        }),
-    );
+    let app = Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get({
+                let h = Arc::clone(&hits_srv);
+                move || {
+                    let h = Arc::clone(&h);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "resource": "http://mcp.invalid",
+                            "authorization_servers": [format!("http://{addr}")]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/register",
+            post(move || {
+                let h = Arc::clone(&hits_srv);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "client_id": "should-never-reach" }))
+                }
+            }),
+        );
     let srv = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
 
-    let mgr = new_auth_manager("https://mcp.example.com", false)
-        .await
-        .unwrap();
+    // Use matching `http://` schemes so discovery exercises the loopback-host SSRF check (not HTTPS downgrade).
+    let mgr = new_auth_manager("http://mcp.invalid", false).await.unwrap();
     let challenge =
         format!("Bearer resource_metadata=\"http://{addr}/.well-known/oauth-protected-resource\"");
     let err = mgr
         .resolve_metadata_from_challenge(Some(&challenge))
         .await
-        .expect_err("public server must not follow private/loopback metadata URL");
+        .expect_err("non-loopback server must not follow loopback metadata URL");
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
-        "SSRF guard must block private/loopback metadata URL before sending any request (err: {err})"
+        "SSRF guard must block loopback metadata URL before sending any request (err: {err})"
     );
+
+    let block_timeout = std::time::Duration::from_secs(2);
+    let loopback_err = attempt_dcr_registration(
+        "https://mcp.invalid",
+        &format!("http://{addr}/register"),
+        block_timeout,
+    )
+    .await
+    .expect("loopback SSRF rejection must happen immediately without timing out")
+    .expect_err("non-loopback server must reject loopback registration endpoint");
+    assert!(
+        loopback_err.to_string().contains("address not allowed"),
+        "expected address policy rejection for loopback endpoint, got: {loopback_err}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "SSRF guard must block loopback registration request before sending any HTTP request"
+    );
+
+    let imds_err = attempt_dcr_registration(
+        "https://mcp.invalid",
+        "https://169.254.169.254/register",
+        block_timeout,
+    )
+    .await
+    .expect("link-local/IMDS SSRF rejection must happen immediately without timing out")
+    .expect_err("link-local/IMDS endpoint must remain blocked");
+    assert!(
+        imds_err.to_string().contains("address not allowed"),
+        "expected address policy rejection for link-local/IMDS endpoint, got: {imds_err}"
+    );
+
     srv.abort();
+}
+
+#[tokio::test]
+async fn runtime_auth_manager_allows_private_addresses_by_default() {
+    let probe_timeout = std::time::Duration::from_millis(200);
+    for endpoint in [
+        "https://10.0.0.1:0/register",
+        "https://100.64.0.1:0/register",
+        "https://[fd00::1]:0/register",
+    ] {
+        match attempt_dcr_registration("https://mcp.corp.invalid", endpoint, probe_timeout).await {
+            Ok(Err(err)) => {
+                assert!(
+                    !err.to_string().contains("address not allowed"),
+                    "private address `{endpoint}` must be allowed by OAuth address policy, got: {err}"
+                );
+            }
+            // Pre-connect address policy rejection happens synchronously before any socket I/O;
+            // hitting the connect timeout means the address passed the SSRF policy check.
+            Err(_elapsed) => {}
+            Ok(Ok(_)) => panic!("unexpected successful registration against `{endpoint}`"),
+        }
+    }
 }
 
 #[tokio::test]
