@@ -44,13 +44,11 @@ pub fn decode_icacls_save_bytes(raw: &[u8]) -> Option<String> {
     let has_bom = raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE;
     let body = if has_bom { &raw[2..] } else { raw };
     if has_bom || body.contains(&0) {
-        if !body.len().is_multiple_of(2) {
+        let (chunks, remainder) = body.as_chunks::<2>();
+        if !remainder.is_empty() {
             return None;
         }
-        let u16s: Vec<u16> = body
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let u16s: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
         String::from_utf16(&u16s).ok()
     } else {
         std::str::from_utf8(body).ok().map(str::to_string)
