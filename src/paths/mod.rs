@@ -1,4 +1,5 @@
 mod windows;
+mod windows_stdio;
 
 use directories::ProjectDirs;
 use sha2::{Digest, Sha256};
@@ -10,6 +11,7 @@ pub use windows::{
 };
 #[cfg(windows)]
 pub use windows::{restrict_windows_acl, windows_current_user_sid};
+pub use windows_stdio::clear_stdio_inherit_flags;
 
 /// Sensitive `TEA_MCP_*` environment variables that must never be implicitly
 /// inherited by detached bridge daemons or third-party `stdio` MCP subprocesses.

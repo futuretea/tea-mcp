@@ -68,9 +68,10 @@ pattern:
   rules:
     - id: safety/no-unsafe
       paths: ["src/**"]
+      exclude: ["src/paths/windows_stdio.rs"]
       regex: '\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b|\()'
-      message: "unsafe blocks are forbidden in src/"
-      why: "tea-mcp enforces zero unsafe code in src/."
+      message: "unsafe blocks are forbidden in src/ (except audited Win32 primitive in src/paths/windows_stdio.rs)"
+      why: "tea-mcp enforces zero unsafe code across src/, with a single audited exemption for SetHandleInformation in src/paths/windows_stdio.rs."
       hint: "Use safe standard library or vetted crate APIs instead of unsafe blocks."
     - id: safety/no-plaintext-credential-store
       paths: ["src/**"]

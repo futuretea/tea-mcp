@@ -68,6 +68,7 @@ pub async fn spawn_bridge_detached_with_bin(
     }
     #[cfg(windows)]
     {
+        crate::paths::clear_stdio_inherit_flags();
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
