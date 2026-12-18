@@ -30,7 +30,7 @@ const TARGETS = [
     rustTarget: "x86_64-unknown-linux-gnu",
     os: ["linux"],
     cpu: ["x64"],
-    libc: ["gnu"],
+    libc: ["glibc"],
     binName: "tea-mcp",
   },
   {
@@ -39,7 +39,7 @@ const TARGETS = [
     rustTarget: "aarch64-unknown-linux-gnu",
     os: ["linux"],
     cpu: ["arm64"],
-    libc: ["gnu"],
+    libc: ["glibc"],
     binName: "tea-mcp",
   },
   {
