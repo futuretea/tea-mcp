@@ -9,12 +9,17 @@ Use `tea-mcp` to interact with remote Streamable HTTP or local `stdio` MCP serve
 
 ## Core Rules
 
-1. **Discover progressively**: **SHOULD** follow `tea-mcp --json` → `grep` → `tool get` → `tool call`. Avoid `tool list --full` on large servers when `grep --json --fields session,tools` narrows the target first.
-2. **Use structured output for parsing**: **MUST** pass `--json` (optionally `--fields <f1,f2>`) when consuming output programmatically. Stdout is pure JSON; warnings, notices, and structured errors go exclusively to stderr.
-3. **Never blindly retry `tool call` on exit `3`**: `tool call` intentionally disables auto-replay (`idempotent = false`). On exit code `3` (disconnect or timeout), **MUST NOT** re-run the call immediately—inspect `tea-mcp session logs <session>` and verify remote side effects first. Idempotent read commands (`list`, `get`, `read`, `grep`, `ping`) auto-respawn crashed bridges safely.
+1. **Assume installed; skip routine preflight checks**: When a session is already known, run the target command directly. **MUST NOT** run `--version`, `session list`, `session show`, or `session ping` before every query—only inspect installation or session health on `command not found`, first connection, environment changes, or command failure. If `tea-mcp` is missing, stop and offer official installation options instead of installing without approval:
+   - Homebrew: `brew install futuretea/tap/tea-mcp`
+   - npm / pnpm (prebuilt binaries, zero `postinstall`): `npx @futuretea/tea-mcp` or `npm install -g @futuretea/tea-mcp`
+   - GitHub Releases: download the platform archive and verify `SHA256SUMS.txt` from `https://github.com/futuretea/tea-mcp/releases`
+   - Cargo: `cargo install --git https://github.com/futuretea/tea-mcp`
+   Use `tea-mcp <cmd> --help` or `tea-mcp help --skill` for exact CLI syntax.
+2. **Discover progressively with pure structured output**: **SHOULD** follow `tea-mcp --json` → `grep --json --fields session,tools` → `tool get --json --fields name,inputSchema` → `tool call --json`. Avoid `tool list --full` on large servers when `grep` narrows the target first. **MUST** pass `--json` when consuming output programmatically: stdout is pure JSON while warnings, notices, and structured errors go exclusively to stderr. Never parse human-formatted output or truncate JSON with `head -c`; when `tool call --json` returns `structuredContent`, prefer it without duplicating `content` as a second source of truth.
+3. **Never blindly retry `tool call` on exit `3`; confirm mutating calls**: `tool call` intentionally disables auto-replay (`idempotent = false`). On exit code `3` (disconnect or timeout), **MUST NOT** re-run the call immediately—inspect `tea-mcp session logs <session>` and verify remote side effects first. Idempotent read commands (`list`, `get`, `read`, `grep`, `ping`) auto-respawn crashed bridges safely. Before calling any tool that creates, modifies, deletes, or deploys remote state, **MUST** inspect its schema, confirm arguments, and obtain user approval; after calling, check `isError` (when `isError: true`, `tool call --json` still prints JSON to stdout and exits `2`).
 4. **Target sessions explicitly**: Pass `-s <session>` (or set `TEA_MCP_SESSION`) on session-scoped commands whenever more than one session is active. Omitting `-s` auto-selects only when exactly one active session exists (exits `5` if none exist, `1` if multiple exist); `grep` omits `-s` to search all active sessions.
-5. **Keep secrets off argv and expect fail-closed storage**: Pass secrets via stdin or env (`--client-secret-stdin`, `--proxy-bearer-token-stdin`, `TEA_MCP_STORE_PASSPHRASE`, `TEA_MCP_STORE_KEY_FILE`). On headless hosts without an OS Keychain, `tea-mcp` exits `4` instead of writing plaintext—opt in explicitly with `TEA_MCP_CREDENTIAL_STORE=encrypted-file`.
-6. **Respect trust and confirmation gates**: Auto-discovered CWD configs (e.g., `./.mcp.json`) block `${VAR}` expansion and `-H` headers unless `--trust-cwd-config` or an explicit config path is given; bulk imports skip `stdio` unless `--stdio` is passed. Preview destructive cleanups with `tea-mcp clean --all --dry-run` before passing `--yes`.
+5. **Keep secrets off argv and expect fail-closed storage**: Never echo tokens, client secrets, `Authorization` headers, or raw OAuth responses in logs or final replies. Pass secrets via stdin or env (`--client-secret-stdin`, `--proxy-bearer-token-stdin`, `TEA_MCP_CLIENT_SECRET`, `TEA_MCP_PROXY_BEARER_TOKEN`, `TEA_MCP_STORE_PASSPHRASE`, `TEA_MCP_STORE_KEY_FILE`). On headless hosts without an OS Keychain, `tea-mcp` exits `4` instead of writing plaintext—opt in explicitly with `TEA_MCP_CREDENTIAL_STORE=encrypted-file`. OAuth profiles are isolated by `origin+path#profile`, and distinct accounts **SHOULD** use explicit `--profile` names.
+6. **Respect trust, exposure, and cleanup gates**: Auto-discovered CWD configs (e.g., `./.mcp.json`) block `${VAR}` expansion and `-H` headers unless `--trust-cwd-config` or an explicit config path is given; bulk imports skip `stdio` unless `--stdio` is passed. Before starting `--proxy`, check port occupancy and pick a free port rather than killing existing listeners; non-loopback binds require user confirmation and a bearer token (otherwise exit `4`). **MUST NOT** close a user's long-lived sessions automatically—only clean up temporary sessions created for the current task. Preview destructive cleanups (`clean --sessions/--auth/--logs/--all`) with `--dry-run` and get user confirmation before passing `--yes`; before `session close --all --yes`, inspect scope with `session list --json` and get approval.
 
 ## Workflows
 
@@ -43,12 +48,14 @@ Argument parsing rules (`tool call` and `prompt get`):
 
 ### 2. Sessions & Diagnostics
 
-```bash
-# Connect to a Streamable HTTP server or explicit config file (use file:entry for a single entry)
-tea-mcp session connect https://mcp.example.com --name demo
-tea-mcp session connect ./mcp.json --stdio
+Prefer connecting to an explicit URL or single config entry (`<file>:<entry>`); only connect a whole config file when bulk import is requested (confirm trusted commands before adding `--stdio`):
 
-# Health, metadata, and redacted JSONL bridge logs
+```bash
+# Connect to a Streamable HTTP server or explicit config entry
+tea-mcp session connect https://mcp.example.com --name demo --json
+tea-mcp session connect ./mcp.json:filesystem --name fs --json
+
+# Health, metadata, and redacted JSONL bridge logs (only when diagnosing or connecting)
 tea-mcp session list --json
 tea-mcp session show demo --json
 tea-mcp session ping demo --json
@@ -56,6 +63,12 @@ tea-mcp session logs demo -n 50 --since 10m
 tea-mcp session restart demo
 tea-mcp session close demo
 ```
+
+Recovery order: `session show` / `session ping` → `session logs` → `session restart` → reconnect → approved cleanup.
+- `401` / expired token: check `auth status`, re-run `auth login` for the same URL and `--profile`, then `session restart` (at most one re-login attempt per URL+profile in a turn; if it still fails, stop and report).
+- Protocol mismatch or expired stateful session: run `session restart`; `session log-level` applies only to legacy `<= 2025-11-25` servers.
+- TLS certificate errors: verify host certificates first; only pass `--insecure` temporarily after explicit user confirmation of the risk.
+- Summarize logs using redacted timestamps, error categories, host, and next step instead of pasting raw logs.
 
 ### 3. Resources & Prompts
 
@@ -84,12 +97,16 @@ tea-mcp auth login https://mcp.example.com --profile default
 export TEA_MCP_CREDENTIAL_STORE=encrypted-file
 export TEA_MCP_STORE_PASSPHRASE="<passphrase>"
 printf '%s' "$CLIENT_SECRET" | tea-mcp auth login https://mcp.example.com \
-  --grant client-credentials --client-id bot --client-secret-stdin
+  --profile bot --grant client-credentials --client-id bot --client-secret-stdin
+tea-mcp auth status https://mcp.example.com --profile bot --json
 
 # Local sandbox proxy (defaults to 127.0.0.1; non-loopback requires bearer token)
+# Check port occupancy first; hand off only the local URL, session name, token env var name, and close command
 printf '%s' "$LOCAL_TOKEN" | tea-mcp session connect https://mcp.example.com \
-  --name demo --proxy 8787 --proxy-bearer-token-stdin
+  --name proxy-demo --proxy 127.0.0.1:8787 --proxy-bearer-token-stdin --json
 ```
+
+Before running `tea-mcp auth logout`, warn that sessions sharing that profile will be affected.
 
 ## Exit Codes & Recovery
 
@@ -111,5 +128,7 @@ printf '%s' "$LOCAL_TOKEN" | tea-mcp session connect https://mcp.example.com \
 | Passing `--fields` without `--json` | Combine `--json --fields f1,f2` |
 | Passing `--json` with `-o` or `--raw` on `resource read` | Omit `--json` when writing raw bytes or saving to a file |
 | Passing `id:=123` when the schema requires a string | Pass `id:='"123"'` or `--input '{"id":"123"}'` |
+| Treating `grep` exit code `5` as a connection failure | Exit `5` with `[]` means no match—broaden the query or run `tool list` |
 | Retrying a failed `tool call` after exit code `3` | Run `tea-mcp session logs <session>` and verify remote state before deciding |
-| Running `tea-mcp clean --all` non-interactively without `--yes` | Preview with `tea-mcp clean --all --dry-run`, then pass `--yes` |
+| Killing an existing process on `--proxy` port conflict | Pick a free port or ask the user before terminating any listener |
+| Running `tea-mcp clean --all` or `session close --all` without preview | Preview with `--dry-run` / `session list --json` and get approval before passing `--yes` |
