@@ -9,7 +9,9 @@ use crate::cli::SessionConnectArgs;
 use crate::cli::args::{format_host_port, parse_proxy_bind};
 use crate::config::{ConfigLoadOptions, LoadedTarget, load_connect_targets, parse_cli_headers};
 use crate::error::{AppError, RedactedSecret};
-use crate::storage::credentials::{SessionSecretBundle, build_credential_backend, session_slot};
+use crate::storage::credentials::{
+    CredentialBackend, SessionSecretBundle, build_credential_backend, session_slot,
+};
 use crate::storage::sessions::{ProfilesRegistry, SessionStore, SessionTargetSpec};
 
 use super::session::{format_proxy_url, format_target};
@@ -143,6 +145,7 @@ async fn connect_single_target(
     profiles: &ProfilesRegistry,
     normalized_proxy: Option<&str>,
     proxy_token: Option<&RedactedSecret>,
+    cred_backend: &mut Option<Box<dyn CredentialBackend>>,
 ) -> Result<Value, AppError> {
     let session_name = args
         .name
@@ -157,7 +160,8 @@ async fn connect_single_target(
     };
     let wrote_secret = !secret_bundle.is_empty();
     if wrote_secret {
-        let backend = build_credential_backend(ctx.paths.clone(), &ctx.store_choice);
+        let backend = cred_backend
+            .get_or_insert_with(|| build_credential_backend(ctx.paths.clone(), &ctx.store_choice));
         let encoded = serde_json::to_string(&secret_bundle).map_err(|e| {
             AppError::server(format!("Failed to encode session secrets: {e}"), None)
         })?;
@@ -187,7 +191,9 @@ async fn connect_single_target(
         Ok(pair) => pair,
         Err(err) => {
             if wrote_secret {
-                let backend = build_credential_backend(ctx.paths.clone(), &ctx.store_choice);
+                let backend = cred_backend.get_or_insert_with(|| {
+                    build_credential_backend(ctx.paths.clone(), &ctx.store_choice)
+                });
                 let _ = backend.delete_secret(&session_slot(&session_name));
             }
             return Err(err);
@@ -281,6 +287,7 @@ pub(super) async fn run_connect(
 
     let store = SessionStore::new(ctx.paths.clone());
     let profiles = store.load_profiles()?;
+    let mut cred_backend: Option<Box<dyn CredentialBackend>> = None;
     let mut results = Vec::new();
     for target in loaded.targets {
         results.push(
@@ -291,6 +298,7 @@ pub(super) async fn run_connect(
                 &profiles,
                 normalized_proxy.as_deref(),
                 proxy_token.as_ref(),
+                &mut cred_backend,
             )
             .await?,
         );

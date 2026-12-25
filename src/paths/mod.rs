@@ -79,6 +79,14 @@ impl AppPaths {
         self.home.join("credentials.enc.lock")
     }
 
+    pub fn keychain_vault_file(&self) -> PathBuf {
+        self.home.join("keychain-vault.enc")
+    }
+
+    pub fn keychain_vault_lock_file(&self) -> PathBuf {
+        self.home.join("keychain-vault.enc.lock")
+    }
+
     pub fn bridges_dir(&self) -> PathBuf {
         self.home.join("bridges")
     }

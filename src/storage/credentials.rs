@@ -1,17 +1,24 @@
 use crate::cli::args::{CredentialStoreChoice, EncryptedKeySource};
 use crate::error::{AppError, RedactedSecret};
 use crate::paths::AppPaths;
-use crate::storage::{acquire_exclusive_lock, atomic_write_bytes};
+use crate::storage::acquire_exclusive_lock;
+use crate::storage::vault::{
+    VaultSpec, load_vault_map, remove_vault_file, save_vault_map, vault_has_content,
+};
 use argon2::Argon2;
 use base64::Engine;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 
-const VAULT_AAD: &[u8] = b"tea-mcp-credentials-v1";
+const ENCRYPTED_VAULT_AAD: &[u8] = b"tea-mcp-credentials-v1";
+const KEYCHAIN_VAULT_AAD: &[u8] = b"tea-mcp-keychain-vault-v1";
+const KEYCHAIN_MASTER_KEY_ACCOUNT: &str = "vault-master-key-v1";
 const KEYCHAIN_UNAVAILABLE_HINT: &str = "OS keychain unavailable; refusing silent plaintext fallback. Opt in explicitly with `TEA_MCP_CREDENTIAL_STORE=encrypted-file` and `TEA_MCP_STORE_PASSPHRASE` (or `TEA_MCP_STORE_KEY_FILE`), or unlock your system keyring daemon.";
+const KEYCHAIN_MISSING_MASTER_KEY_HINT: &str = "Restore the `tea-mcp` (`vault-master-key-v1`) entry in your OS keychain, or reset local state with `tea-mcp clean --all --yes` and re-authenticate.";
+const KEYCHAIN_CORRUPTED_MASTER_KEY_HINT: &str = "Delete or replace the corrupted `tea-mcp` (`vault-master-key-v1`) entry in your OS keychain, run `tea-mcp clean --all --yes` if resetting local state, and re-authenticate.";
 
 /// Session-scoped secret payload stored under `session:<name>` slot in CredentialBackend.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -34,23 +41,23 @@ pub trait CredentialBackend: Send + Sync {
     fn delete_secret(&self, slot: &str) -> Result<(), AppError>;
 }
 
-pub struct KeychainBackend {
-    pub service: String,
+trait MasterKeyProvider: Send + Sync {
+    fn load_key(&self) -> Result<Option<RedactedSecret>, AppError>;
+    fn save_key(&self, encoded: &RedactedSecret) -> Result<(), AppError>;
+}
+
+struct OsKeychainMasterKeyProvider {
+    service: String,
+    account: String,
     simulated_error: Option<String>,
 }
 
-impl KeychainBackend {
-    pub fn new() -> Self {
+impl OsKeychainMasterKeyProvider {
+    fn new(service: impl Into<String>, simulated_error: Option<String>) -> Self {
         Self {
-            service: "tea-mcp".into(),
-            simulated_error: None,
-        }
-    }
-
-    pub fn with_simulated_unavailable(reason: impl Into<String>) -> Self {
-        Self {
-            service: "tea-mcp".into(),
-            simulated_error: Some(reason.into()),
+            service: service.into(),
+            account: KEYCHAIN_MASTER_KEY_ACCOUNT.into(),
+            simulated_error,
         }
     }
 
@@ -63,17 +70,152 @@ impl KeychainBackend {
         )
     }
 
-    fn entry(&self, slot: &str) -> Result<keyring::Entry, AppError> {
+    fn entry(&self) -> Result<keyring::Entry, AppError> {
         if let Some(reason) = &self.simulated_error {
             return Err(self.unavailable_error(reason));
         }
-        keyring::Entry::new(&self.service, slot).map_err(|e| self.unavailable_error(e))
+        keyring::Entry::new(&self.service, &self.account).map_err(|e| self.unavailable_error(e))
     }
 }
 
-impl Default for KeychainBackend {
-    fn default() -> Self {
-        Self::new()
+impl MasterKeyProvider for OsKeychainMasterKeyProvider {
+    fn load_key(&self) -> Result<Option<RedactedSecret>, AppError> {
+        let entry = self.entry()?;
+        match entry.get_password() {
+            Ok(pw) => Ok(Some(RedactedSecret::new(pw))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(self.unavailable_error(e)),
+        }
+    }
+
+    fn save_key(&self, encoded: &RedactedSecret) -> Result<(), AppError> {
+        let entry = self.entry()?;
+        entry
+            .set_password(encoded.expose())
+            .map_err(|e| self.unavailable_error(e))
+    }
+}
+
+pub struct KeychainBackend {
+    pub paths: AppPaths,
+    provider: Arc<dyn MasterKeyProvider>,
+    cached_key: RwLock<Option<[u8; 32]>>,
+}
+
+impl KeychainBackend {
+    pub fn new(paths: AppPaths) -> Self {
+        Self::with_provider(
+            paths,
+            Arc::new(OsKeychainMasterKeyProvider::new("tea-mcp", None)),
+        )
+    }
+
+    pub fn with_simulated_unavailable(paths: AppPaths, reason: impl Into<String>) -> Self {
+        Self::with_provider(
+            paths,
+            Arc::new(OsKeychainMasterKeyProvider::new(
+                "tea-mcp",
+                Some(reason.into()),
+            )),
+        )
+    }
+
+    fn with_provider(paths: AppPaths, provider: Arc<dyn MasterKeyProvider>) -> Self {
+        Self {
+            paths,
+            provider,
+            cached_key: RwLock::new(None),
+        }
+    }
+
+    fn vault_spec(path: &Path) -> VaultSpec<'_> {
+        VaultSpec {
+            path,
+            expected_kdf: "keychain-raw-256",
+            aad: KEYCHAIN_VAULT_AAD,
+            corrupted_hint: "Verify `keychain-vault.enc` integrity or reset via `tea-mcp clean --all --yes`.",
+            decrypt_err: "Failed to decrypt `keychain-vault.enc` (wrong keychain master key or tampered file).",
+            decrypt_hint: KEYCHAIN_MISSING_MASTER_KEY_HINT,
+        }
+    }
+
+    fn missing_master_key_error(&self) -> AppError {
+        AppError::auth(
+            format!(
+                "OS keychain master key `{KEYCHAIN_MASTER_KEY_ACCOUNT}` is missing while `{}` exists; refusing to overwrite existing encrypted vault.",
+                self.paths.keychain_vault_file().display()
+            ),
+            Some(KEYCHAIN_MISSING_MASTER_KEY_HINT.into()),
+        )
+    }
+
+    fn decode_master_key(raw: &RedactedSecret) -> Result<[u8; 32], AppError> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw.expose().trim())
+            .map_err(|_| {
+                AppError::auth(
+                    format!("Corrupted OS keychain master key `{KEYCHAIN_MASTER_KEY_ACCOUNT}` (invalid base64)."),
+                    Some(KEYCHAIN_CORRUPTED_MASTER_KEY_HINT.into()),
+                )
+            })?;
+        bytes.try_into().map_err(|_| {
+            AppError::auth(
+                format!("Corrupted OS keychain master key `{KEYCHAIN_MASTER_KEY_ACCOUNT}` (expected 32 bytes)."),
+                Some(KEYCHAIN_CORRUPTED_MASTER_KEY_HINT.into()),
+            )
+        })
+    }
+
+    fn read_cached_key(&self) -> Option<[u8; 32]> {
+        *self.cached_key.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cache_key(&self, key: [u8; 32]) {
+        *self.cached_key.write().unwrap_or_else(|e| e.into_inner()) = Some(key);
+    }
+
+    fn load_or_probe_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+        if let Some(key) = self.read_cached_key() {
+            return Ok(Some(key));
+        }
+        let Some(raw) = self.provider.load_key()? else {
+            return Ok(None);
+        };
+        let key = Self::decode_master_key(&raw)?;
+        self.cache_key(key);
+        Ok(Some(key))
+    }
+
+    fn resolve_existing_key(&self, vault_path: &Path) -> Result<Option<[u8; 32]>, AppError> {
+        if let Some(key) = self.load_or_probe_key()? {
+            return Ok(Some(key));
+        }
+        if !vault_has_content(vault_path)? {
+            return Ok(None);
+        }
+        // Re-probe once: a concurrent cold-start writer publishes the master key before the vault file.
+        if let Some(key) = self.load_or_probe_key()? {
+            return Ok(Some(key));
+        }
+        Err(self.missing_master_key_error())
+    }
+
+    fn ensure_key_under_lock(&self, vault_path: &Path) -> Result<[u8; 32], AppError> {
+        if let Some(key) = self.load_or_probe_key()? {
+            return Ok(key);
+        }
+        if vault_has_content(vault_path)? {
+            if let Some(key) = self.load_or_probe_key()? {
+                return Ok(key);
+            }
+            return Err(self.missing_master_key_error());
+        }
+        let mut key = [0u8; 32];
+        rand::rng().fill_bytes(&mut key);
+        let encoded = RedactedSecret::new(base64::engine::general_purpose::STANDARD.encode(key));
+        self.provider.save_key(&encoded)?;
+        self.cache_key(key);
+        Ok(key)
     }
 }
 
@@ -83,37 +225,53 @@ impl CredentialBackend for KeychainBackend {
     }
 
     fn get_secret(&self, slot: &str) -> Result<Option<RedactedSecret>, AppError> {
-        let entry = self.entry(slot)?;
-        match entry.get_password() {
-            Ok(pw) => Ok(Some(RedactedSecret::new(pw))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(self.unavailable_error(e)),
+        let vault_path = self.paths.keychain_vault_file();
+        let Some(key) = self.resolve_existing_key(&vault_path)? else {
+            return Ok(None);
+        };
+        if !vault_has_content(&vault_path)? {
+            return Ok(None);
         }
+        let _lock = acquire_exclusive_lock(&self.paths.keychain_vault_lock_file())?;
+        let spec = Self::vault_spec(&vault_path);
+        let map = load_vault_map(&spec, |_| Ok(key))?;
+        Ok(map.get(slot).map(RedactedSecret::new))
     }
 
     fn set_secret(&self, slot: &str, value: &RedactedSecret) -> Result<(), AppError> {
-        let entry = self.entry(slot)?;
-        entry
-            .set_password(value.expose())
-            .map_err(|e| self.unavailable_error(e))
+        let vault_path = self.paths.keychain_vault_file();
+        let initial_key = self.resolve_existing_key(&vault_path)?;
+        let _lock = acquire_exclusive_lock(&self.paths.keychain_vault_lock_file())?;
+        let key = match initial_key {
+            Some(k) => k,
+            None => self.ensure_key_under_lock(&vault_path)?,
+        };
+        let spec = Self::vault_spec(&vault_path);
+        let mut map = load_vault_map(&spec, |_| Ok(key))?;
+        map.insert(slot.to_string(), value.expose().to_string());
+        save_vault_map(&spec, &map, &key, &[])
     }
 
     fn delete_secret(&self, slot: &str) -> Result<(), AppError> {
-        let entry = self.entry(slot)?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(self.unavailable_error(e)),
+        let vault_path = self.paths.keychain_vault_file();
+        let Some(key) = self.resolve_existing_key(&vault_path)? else {
+            return Ok(());
+        };
+        if !vault_has_content(&vault_path)? {
+            return Ok(());
         }
+        let _lock = acquire_exclusive_lock(&self.paths.keychain_vault_lock_file())?;
+        let spec = Self::vault_spec(&vault_path);
+        let mut map = load_vault_map(&spec, |_| Ok(key))?;
+        if map.remove(slot).is_some() {
+            if map.is_empty() {
+                remove_vault_file(&vault_path)?;
+            } else {
+                save_vault_map(&spec, &map, &key, &[])?;
+            }
+        }
+        Ok(())
     }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct EncryptedVaultEnvelope {
-    version: u8,
-    kdf: String,
-    salt_b64: String,
-    nonce_b64: String,
-    ciphertext_b64: String,
 }
 
 pub struct EncryptedFileBackend {
@@ -124,6 +282,17 @@ pub struct EncryptedFileBackend {
 impl EncryptedFileBackend {
     pub fn new(paths: AppPaths, key_source: EncryptedKeySource) -> Self {
         Self { paths, key_source }
+    }
+
+    fn vault_spec(path: &Path) -> VaultSpec<'_> {
+        VaultSpec {
+            path,
+            expected_kdf: "argon2id",
+            aad: ENCRYPTED_VAULT_AAD,
+            corrupted_hint: "Verify `credentials.enc` integrity or recreate via `tea-mcp clean --auth`.",
+            decrypt_err: "Failed to decrypt `credentials.enc` (wrong passphrase/key or tampered file).",
+            decrypt_hint: "Check `TEA_MCP_STORE_PASSPHRASE` or `TEA_MCP_STORE_KEY_FILE`.",
+        }
     }
 
     fn resolve_key_material(&self) -> Result<Vec<u8>, AppError> {
@@ -161,110 +330,17 @@ impl EncryptedFileBackend {
 
     fn load_map_unlocked(&self) -> Result<BTreeMap<String, String>, AppError> {
         let path = self.paths.encrypted_credentials_file();
-        let bytes = match std::fs::read(&path) {
-            Ok(b) if b.is_empty() => return Ok(BTreeMap::new()),
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(e) => {
-                return Err(AppError::auth(
-                    format!("Failed to read encrypted store `{}`: {e}", path.display()),
-                    None,
-                ));
-            }
-        };
-
-        let env: EncryptedVaultEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
-            AppError::auth(
-                format!("Corrupted encrypted credential store: {e}"),
-                Some(
-                    "Verify `credentials.enc` integrity or recreate via `tea-mcp clean --auth`."
-                        .into(),
-                ),
-            )
-        })?;
-        if env.version != 1 || env.kdf != "argon2id" {
-            return Err(AppError::auth(
-                format!(
-                    "Unsupported encrypted credential store version `{}` or KDF `{}`.",
-                    env.version, env.kdf
-                ),
-                Some("Upgrade `tea-mcp` or re-create the encrypted credential store.".into()),
-            ));
-        }
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let salt = b64
-            .decode(&env.salt_b64)
-            .map_err(|_| AppError::auth("Invalid salt encoding in credential store.", None))?;
-        let nonce_bytes = b64
-            .decode(&env.nonce_b64)
-            .map_err(|_| AppError::auth("Invalid nonce encoding in credential store.", None))?;
-        let ciphertext = b64.decode(&env.ciphertext_b64).map_err(|_| {
-            AppError::auth("Invalid ciphertext encoding in credential store.", None)
-        })?;
-
-        let nonce_arr: [u8; 12] = nonce_bytes
-            .try_into()
-            .map_err(|_| AppError::auth("Invalid nonce length in credential store.", None))?;
-
-        let key = self.derive_key(&salt)?;
-        let cipher = ChaCha20Poly1305::new_from_slice(&key)
-            .map_err(|_| AppError::auth("Invalid cipher key length.", None))?;
-        let nonce = Nonce::from(nonce_arr);
-        let plaintext = cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: &ciphertext,
-                    aad: VAULT_AAD,
-                },
-            )
-            .map_err(|_| {
-                AppError::auth(
-                    "Failed to decrypt `credentials.enc` (wrong passphrase/key or tampered file).",
-                    Some("Check `TEA_MCP_STORE_PASSPHRASE` or `TEA_MCP_STORE_KEY_FILE`.".into()),
-                )
-            })?;
-
-        serde_json::from_slice(&plaintext).map_err(|e| {
-            AppError::auth(format!("Corrupted decrypted credential payload: {e}"), None)
-        })
+        let spec = Self::vault_spec(&path);
+        load_vault_map(&spec, |salt| self.derive_key(salt))
     }
 
     fn save_map_unlocked(&self, map: &BTreeMap<String, String>) -> Result<(), AppError> {
         let mut salt = [0u8; 16];
-        let mut nonce_bytes = [0u8; 12];
         rand::rng().fill_bytes(&mut salt);
-        rand::rng().fill_bytes(&mut nonce_bytes);
-
         let key = self.derive_key(&salt)?;
-        let cipher = ChaCha20Poly1305::new_from_slice(&key)
-            .map_err(|_| AppError::auth("Invalid cipher key length.", None))?;
-        let plaintext = serde_json::to_vec(map).map_err(|e| {
-            AppError::server(format!("Failed to serialize credential map: {e}"), None)
-        })?;
-        let nonce = Nonce::from(nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: &plaintext,
-                    aad: VAULT_AAD,
-                },
-            )
-            .map_err(|_| AppError::server("Failed to encrypt credential store.", None))?;
-
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let env = EncryptedVaultEnvelope {
-            version: 1,
-            kdf: "argon2id".into(),
-            salt_b64: b64.encode(salt),
-            nonce_b64: b64.encode(nonce_bytes),
-            ciphertext_b64: b64.encode(ciphertext),
-        };
-        let encoded = serde_json::to_vec_pretty(&env).map_err(|e| {
-            AppError::server(format!("Failed to serialize vault envelope: {e}"), None)
-        })?;
-        atomic_write_bytes(&self.paths.encrypted_credentials_file(), &encoded, true)
+        let path = self.paths.encrypted_credentials_file();
+        let spec = Self::vault_spec(&path);
+        save_vault_map(&spec, map, &key, &salt)
     }
 }
 
@@ -306,15 +382,36 @@ pub fn build_credential_backend(
         && matches!(choice, CredentialStoreChoice::Keychain)
     {
         return Box::new(KeychainBackend::with_simulated_unavailable(
+            paths,
             "headless environment (simulated unavailable keychain)",
         ));
     }
     match choice {
-        CredentialStoreChoice::Keychain => Box::new(KeychainBackend::new()),
+        CredentialStoreChoice::Keychain => Box::new(KeychainBackend::new(paths)),
         CredentialStoreChoice::EncryptedFile(key_source) => {
             Box::new(EncryptedFileBackend::new(paths, key_source.clone()))
         }
     }
+}
+
+/// Remove the local keychain vault under the vault lock without touching the OS keychain master key.
+pub fn remove_keychain_vault(paths: &AppPaths) -> Result<(), AppError> {
+    let vault_path = paths.keychain_vault_file();
+    match std::fs::symlink_metadata(&vault_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(AppError::server(
+                format!(
+                    "Failed to inspect encrypted store `{}`: {e}",
+                    vault_path.display()
+                ),
+                None,
+            ));
+        }
+        Ok(_) => {}
+    }
+    let _lock = acquire_exclusive_lock(&paths.keychain_vault_lock_file())?;
+    remove_vault_file(&vault_path)
 }
 
 /// Slot key helpers ensuring consistent naming between auth profiles and session secrets.
@@ -327,134 +424,5 @@ pub fn session_slot(session_name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn headless_missing_keychain_refuses_silent_fallback() {
-        let backend = KeychainBackend::with_simulated_unavailable("NoStorageAccess: no dbus");
-        let err = backend
-            .set_secret("auth:default", &RedactedSecret::new("tok_secret_123"))
-            .unwrap_err();
-        assert_eq!(err.exit.as_u8(), 4);
-        assert!(
-            err.hint
-                .as_deref()
-                .unwrap_or("")
-                .contains("TEA_MCP_CREDENTIAL_STORE=encrypted-file")
-        );
-    }
-
-    #[test]
-    fn encrypted_file_backend_encrypts_at_rest_and_rejects_wrong_passphrase() {
-        let dir = TempDir::new().unwrap();
-        let paths = AppPaths::resolve(Some(dir.path().to_path_buf()));
-        let backend = EncryptedFileBackend::new(
-            paths.clone(),
-            EncryptedKeySource::Passphrase(RedactedSecret::new("correct-horse-battery")),
-        );
-        backend
-            .set_secret("auth:work", &RedactedSecret::new("oauth_tok_super_secret"))
-            .unwrap();
-
-        let vault_path = paths.encrypted_credentials_file();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "credentials.enc must enforce 0600 permissions");
-        }
-        let raw_bytes = std::fs::read(&vault_path).unwrap();
-        let raw_str = String::from_utf8_lossy(&raw_bytes);
-        assert!(!raw_str.contains("oauth_tok_super_secret"));
-
-        let loaded = backend.get_secret("auth:work").unwrap().unwrap();
-        assert_eq!(loaded.expose(), "oauth_tok_super_secret");
-
-        let wrong = EncryptedFileBackend::new(
-            paths.clone(),
-            EncryptedKeySource::Passphrase(RedactedSecret::new("wrong-passphrase")),
-        );
-        let err = wrong.get_secret("auth:work").unwrap_err();
-        assert_eq!(err.exit.as_u8(), 4);
-
-        backend.delete_secret("auth:work").unwrap();
-        assert!(backend.get_secret("auth:work").unwrap().is_none());
-    }
-
-    #[test]
-    fn encrypted_file_key_file_roundtrip_and_missing_or_empty_key_file_errors() {
-        let dir = TempDir::new().unwrap();
-        let paths = AppPaths::resolve(Some(dir.path().to_path_buf()));
-
-        let valid_key = dir.path().join("vault.key");
-        std::fs::write(&valid_key, b"random-key-material-32-bytes-ok!").unwrap();
-        let backend =
-            EncryptedFileBackend::new(paths.clone(), EncryptedKeySource::KeyFile(valid_key));
-        backend
-            .set_secret("auth:kf", &RedactedSecret::new("kf_secret_val"))
-            .unwrap();
-        let loaded = backend.get_secret("auth:kf").unwrap().unwrap();
-        assert_eq!(loaded.expose(), "kf_secret_val");
-
-        let missing = EncryptedFileBackend::new(
-            paths.clone(),
-            EncryptedKeySource::KeyFile(dir.path().join("does-not-exist.key")),
-        );
-        assert_eq!(missing.get_secret("auth:kf").unwrap_err().exit.as_u8(), 4);
-
-        let empty_key = dir.path().join("empty.key");
-        std::fs::write(&empty_key, b"").unwrap();
-        let empty_backend =
-            EncryptedFileBackend::new(paths, EncryptedKeySource::KeyFile(empty_key));
-        assert_eq!(
-            empty_backend
-                .get_secret("auth:kf")
-                .unwrap_err()
-                .exit
-                .as_u8(),
-            4
-        );
-    }
-
-    #[test]
-    fn encrypted_file_vault_rejects_bad_version_bad_kdf_and_tampered_ciphertext() {
-        let dir = TempDir::new().unwrap();
-        let paths = AppPaths::resolve(Some(dir.path().to_path_buf()));
-        let backend = EncryptedFileBackend::new(
-            paths.clone(),
-            EncryptedKeySource::Passphrase(RedactedSecret::new("header-check-pass")),
-        );
-        backend
-            .set_secret("auth:hdr", &RedactedSecret::new("secret-hdr"))
-            .unwrap();
-
-        let vault_path = paths.encrypted_credentials_file();
-        let orig_bytes = std::fs::read(&vault_path).unwrap();
-        let orig_val: serde_json::Value = serde_json::from_slice(&orig_bytes).unwrap();
-
-        // Unsupported version
-        let mut bad_ver = orig_val.clone();
-        bad_ver["version"] = serde_json::json!(2);
-        std::fs::write(&vault_path, serde_json::to_vec(&bad_ver).unwrap()).unwrap();
-        assert_eq!(backend.get_secret("auth:hdr").unwrap_err().exit.as_u8(), 4);
-
-        // Unsupported KDF
-        let mut bad_kdf = orig_val.clone();
-        bad_kdf["kdf"] = serde_json::json!("plaintext");
-        std::fs::write(&vault_path, serde_json::to_vec(&bad_kdf).unwrap()).unwrap();
-        assert_eq!(backend.get_secret("auth:hdr").unwrap_err().exit.as_u8(), 4);
-
-        // Tampered ciphertext (flip one byte)
-        let mut tampered = orig_val;
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let mut ct = b64
-            .decode(tampered["ciphertext_b64"].as_str().unwrap())
-            .unwrap();
-        ct[0] ^= 0xFF;
-        tampered["ciphertext_b64"] = serde_json::json!(b64.encode(ct));
-        std::fs::write(&vault_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
-        assert_eq!(backend.get_secret("auth:hdr").unwrap_err().exit.as_u8(), 4);
-    }
-}
+#[path = "credentials_tests.rs"]
+mod tests;

@@ -1,5 +1,6 @@
 pub mod credentials;
 pub mod sessions;
+mod vault;
 
 use crate::error::AppError;
 use crate::paths::{create_private_dir, ensure_dir_exists};

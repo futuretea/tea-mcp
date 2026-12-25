@@ -9,7 +9,7 @@ use crate::cli::SessionAction;
 use crate::cli::args::{format_host_port, parse_proxy_bind};
 use crate::error::AppError;
 use crate::output::format_timestamp;
-use crate::storage::credentials::{build_credential_backend, session_slot};
+use crate::storage::credentials::{CredentialBackend, build_credential_backend, session_slot};
 use crate::storage::sessions::{
     SessionRecord, SessionStatus, SessionStore, SessionTargetSpec, is_bridge_alive,
 };
@@ -290,6 +290,7 @@ async fn run_close(
         vec![ctx.resolve_session(name.as_deref())?]
     };
 
+    let mut cred_backend: Option<Box<dyn CredentialBackend>> = None;
     let mut closed = Vec::new();
     for s in targets {
         let existing = store.load_sessions()?.sessions.get(&s).cloned();
@@ -307,7 +308,9 @@ async fn run_close(
             wait_for_bridge_exit(Path::new(&rec.bridge_lock_path), Duration::from_secs(2)).await;
         }
         if had_secrets {
-            let backend = build_credential_backend(ctx.paths.clone(), &ctx.store_choice);
+            let backend = cred_backend.get_or_insert_with(|| {
+                build_credential_backend(ctx.paths.clone(), &ctx.store_choice)
+            });
             if let Err(err) = backend.delete_secret(&session_slot(&s)) {
                 eprintln!(
                     "WARNING: Failed to remove stored secrets for session `{s}`: {}",

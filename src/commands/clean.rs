@@ -7,8 +7,11 @@ use serde_json::json;
 use crate::bridge::client::send_session_request;
 use crate::bridge::protocol::IpcMethod;
 use crate::cli::CleanArgs;
+use crate::cli::args::CredentialStoreChoice;
 use crate::error::AppError;
-use crate::storage::credentials::{auth_slot, build_credential_backend, session_slot};
+use crate::storage::credentials::{
+    CredentialBackend, auth_slot, build_credential_backend, remove_keychain_vault, session_slot,
+};
 use crate::storage::sessions::{SessionRecord, SessionStore, is_bridge_alive};
 
 use super::CommandContext;
@@ -38,6 +41,7 @@ async fn shutdown_and_clean_session(
     ctx: &CommandContext,
     rec: &SessionRecord,
     removed_bridges: &mut Vec<String>,
+    cred_backend: &mut Option<Box<dyn CredentialBackend>>,
 ) {
     let _ = send_session_request(
         &ctx.paths,
@@ -50,7 +54,8 @@ async fn shutdown_and_clean_session(
     .await;
     wait_for_bridge_exit(Path::new(&rec.bridge_lock_path), Duration::from_secs(2)).await;
     if rec.has_session_secrets {
-        let backend = build_credential_backend(ctx.paths.clone(), &ctx.store_choice);
+        let backend = cred_backend
+            .get_or_insert_with(|| build_credential_backend(ctx.paths.clone(), &ctx.store_choice));
         if let Err(err) = backend.delete_secret(&session_slot(&rec.name)) {
             eprintln!(
                 "WARNING: Failed to remove stored secrets for session `{}`: {}",
@@ -77,12 +82,13 @@ async fn clean_sessions_step(
     dry_run: bool,
     removed_sessions: &mut Vec<String>,
     removed_bridges: &mut Vec<String>,
+    cred_backend: &mut Option<Box<dyn CredentialBackend>>,
 ) -> Result<(), AppError> {
     // MUST shut down Bridges BEFORE deleting socket files!
     for rec in sessions.values() {
         removed_sessions.push(rec.name.clone());
         if !dry_run {
-            shutdown_and_clean_session(ctx, rec, removed_bridges).await;
+            shutdown_and_clean_session(ctx, rec, removed_bridges, cred_backend).await;
         }
     }
     if !dry_run {
@@ -182,12 +188,15 @@ fn clean_auth_profiles(
     store: &SessionStore,
     profile_keys: impl Iterator<Item = String>,
     dry_run: bool,
+    cred_backend: &mut Option<Box<dyn CredentialBackend>>,
 ) -> Result<Vec<String>, AppError> {
     let mut removed = Vec::new();
     for key in profile_keys {
         removed.push(key.clone());
         if !dry_run {
-            let backend = build_credential_backend(ctx.paths.clone(), &ctx.store_choice);
+            let backend = cred_backend.get_or_insert_with(|| {
+                build_credential_backend(ctx.paths.clone(), &ctx.store_choice)
+            });
             if let Err(err) = backend.delete_secret(&auth_slot(&key)) {
                 eprintln!(
                     "WARNING: Failed to remove stored credentials for profile `{key}`: {}",
@@ -205,6 +214,36 @@ fn clean_auth_profiles(
     Ok(removed)
 }
 
+fn emit_clean_summary(
+    ctx: &CommandContext,
+    dry_run: bool,
+    removed_bridges: Vec<String>,
+    removed_sessions: Vec<String>,
+    removed_profiles: Vec<String>,
+    removed_logs: Vec<String>,
+) -> Result<(), AppError> {
+    let summary = json!({
+        "dryRun": dry_run,
+        "removedBridges": removed_bridges,
+        "removedSessions": removed_sessions,
+        "removedProfiles": removed_profiles,
+        "removedLogs": removed_logs,
+    });
+    if ctx.output.json {
+        ctx.emit_json(summary, CLEAN_FIELDS)?;
+    } else {
+        let verb = if dry_run { "Would remove" } else { "Removed" };
+        println!(
+            "{verb}: {} bridge file(s), {} session(s), {} auth profile(s), {} log file(s).",
+            summary["removedBridges"].as_array().map_or(0, Vec::len),
+            summary["removedSessions"].as_array().map_or(0, Vec::len),
+            summary["removedProfiles"].as_array().map_or(0, Vec::len),
+            summary["removedLogs"].as_array().map_or(0, Vec::len),
+        );
+    }
+    Ok(())
+}
+
 pub async fn run_clean(ctx: &CommandContext, args: CleanArgs) -> Result<(), AppError> {
     let clean_sessions = args.all || args.sessions;
     let clean_auth = args.all || args.auth;
@@ -217,6 +256,7 @@ pub async fn run_clean(ctx: &CommandContext, args: CleanArgs) -> Result<(), AppE
     let sessions_reg = store.load_sessions()?;
     let profiles_reg = store.load_profiles()?;
 
+    let mut cred_backend: Option<Box<dyn CredentialBackend>> = None;
     let mut removed_bridges = Vec::new();
     let mut removed_sessions = Vec::new();
     if clean_sessions {
@@ -227,6 +267,7 @@ pub async fn run_clean(ctx: &CommandContext, args: CleanArgs) -> Result<(), AppE
             args.dry_run,
             &mut removed_sessions,
             &mut removed_bridges,
+            &mut cred_backend,
         )
         .await?;
     }
@@ -247,33 +288,26 @@ pub async fn run_clean(ctx: &CommandContext, args: CleanArgs) -> Result<(), AppE
             &store,
             profiles_reg.profiles.keys().cloned(),
             args.dry_run,
+            &mut cred_backend,
         )?
     } else {
         Vec::new()
     };
-
-    let summary = json!({
-        "dryRun": args.dry_run,
-        "removedBridges": removed_bridges,
-        "removedSessions": removed_sessions,
-        "removedProfiles": removed_profiles,
-        "removedLogs": removed_logs,
-    });
-    if ctx.output.json {
-        ctx.emit_json(summary, CLEAN_FIELDS)?;
-    } else {
-        let verb = if args.dry_run {
-            "Would remove"
-        } else {
-            "Removed"
-        };
-        println!(
-            "{verb}: {} bridge file(s), {} session(s), {} auth profile(s), {} log file(s).",
-            removed_bridges.len(),
-            removed_sessions.len(),
-            removed_profiles.len(),
-            removed_logs.len()
-        );
+    if clean_sessions
+        && clean_auth
+        && !args.dry_run
+        && matches!(ctx.store_choice, CredentialStoreChoice::Keychain)
+    {
+        // Recover cleanly under lock if an orphaned keychain-vault.enc remains after the OS keychain master key was removed.
+        remove_keychain_vault(&ctx.paths)?;
     }
-    Ok(())
+
+    emit_clean_summary(
+        ctx,
+        args.dry_run,
+        removed_bridges,
+        removed_sessions,
+        removed_profiles,
+        removed_logs,
+    )
 }
