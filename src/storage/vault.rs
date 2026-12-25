@@ -33,19 +33,21 @@ struct DecodedEnvelope {
     ciphertext: Vec<u8>,
 }
 
-fn is_unsafe_vault_metadata(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return true;
-    }
+fn is_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        (_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_unsafe_vault_metadata(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || !meta.is_file() || is_windows_reparse_point(meta)
 }
 
 fn inspect_vault_file(path: &Path) -> Result<Option<u64>, AppError> {
