@@ -31,6 +31,8 @@ use tokio::sync::{RwLock, broadcast};
 pub struct CatalogProbe {
     pub discoveries: AtomicUsize,
     pub tool_lists: AtomicUsize,
+    pub paginate_tools: AtomicBool,
+    pub fail_second_page: AtomicBool,
     pub rendezvous: OnceLock<tokio::sync::Barrier>,
 }
 
@@ -101,7 +103,7 @@ impl ServerHandler for E2eMcpServer {
 
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         self.catalog.tool_lists.fetch_add(1, Ordering::SeqCst);
@@ -118,7 +120,7 @@ impl ServerHandler for E2eMcpServer {
             "required": ["name"]
         }))
         .unwrap();
-        Ok(ListToolsResult::with_all_items(vec![
+        let mut page = ListToolsResult::with_all_items(vec![
             Tool::new(
                 "search-docs",
                 "Search documentation",
@@ -135,7 +137,23 @@ impl ServerHandler for E2eMcpServer {
                 "Returns remote MCP tool result with isError=true",
                 Arc::new(Map::new()),
             ),
-        ]))
+        ]);
+        if self.catalog.paginate_tools.load(Ordering::SeqCst) {
+            match request.and_then(|params| params.cursor).as_deref() {
+                None => {
+                    page.tools.truncate(1);
+                    page.next_cursor = Some(String::new());
+                }
+                Some("") if self.catalog.fail_second_page.load(Ordering::SeqCst) => {
+                    return Err(McpError::internal_error("second page failed", None));
+                }
+                Some("") => {
+                    page.tools.remove(0);
+                }
+                Some(_) => return Err(McpError::invalid_params("unexpected cursor", None)),
+            }
+        }
+        Ok(page)
     }
 
     async fn call_tool(

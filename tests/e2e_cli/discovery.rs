@@ -20,6 +20,68 @@ async fn query(home: &Path, args: &[&str]) -> Value {
 }
 
 #[tokio::test]
+async fn tool_get_stops_at_the_first_match_but_propagates_errors_before_it() {
+    let srv = spawn_mcp_server(true, None, None).await;
+    let home = TempDir::new().unwrap();
+    srv.catalog.paginate_tools.store(true, Ordering::SeqCst);
+    query(
+        home.path(),
+        &[
+            "session", "connect", &srv.url, "--name", "demo", "--json", "--fields", "name",
+        ],
+    )
+    .await;
+    let all = query(home.path(), &["tool", "list", "--json"]).await;
+    let second = query(home.path(), &["tool", "get", "create-item", "--json"]).await;
+    let missing = run_cli(
+        home.path(),
+        None,
+        &["tool", "get", "SEARCH-DOCS", "--json"],
+        &[],
+        None,
+    )
+    .await;
+    srv.catalog.fail_second_page.store(true, Ordering::SeqCst);
+    let first = run_cli(
+        home.path(),
+        None,
+        &["tool", "get", "search-docs", "--json"],
+        &[],
+        None,
+    )
+    .await;
+    let error = run_cli(
+        home.path(),
+        None,
+        &["tool", "get", "create-item", "--json"],
+        &[],
+        None,
+    )
+    .await;
+    cleanup_sessions(home.path(), &[]).await;
+
+    assert_eq!(all.as_array().unwrap().len(), 4);
+    assert_eq!(second, all[1]);
+    assert_eq!(missing.status.code(), Some(5));
+    assert!(missing.stdout.is_empty());
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first.stdout).unwrap(),
+        all[0]
+    );
+    assert_eq!(error.status.code(), Some(2));
+    assert!(error.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("second page failed"));
+    // Two pages each for list, second, missing and error; only one for first.
+    assert_eq!(srv.catalog.tool_lists.load(Ordering::SeqCst), 9);
+}
+
+#[tokio::test]
 async fn connect_only_lists_tools_when_the_summary_needs_a_count() {
     let srv = spawn_mcp_server(true, None, None).await;
     let home = TempDir::new().unwrap();

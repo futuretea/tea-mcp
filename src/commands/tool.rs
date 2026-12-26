@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use serde_json::Value;
 
-use crate::bridge::client::send_session_request;
+use crate::bridge::client::{lookup_tool, send_session_request};
 use crate::bridge::protocol::IpcMethod;
 use crate::cli::args::parse_tool_args;
 use crate::cli::{SchemaMode, ToolAction};
@@ -76,6 +76,16 @@ async fn run_tool_list(
     Ok(ExitCode::SUCCESS)
 }
 
+// A bridge started before the upgrade can still return the entire catalog.
+fn select_tool(data: Value, name: &str) -> Option<Value> {
+    let Value::Array(tools) = data else {
+        return None;
+    };
+    tools
+        .into_iter()
+        .find(|tool| tool["name"].as_str() == Some(name))
+}
+
 async fn run_tool_get(
     ctx: &CommandContext,
     session: &str,
@@ -83,32 +93,16 @@ async fn run_tool_get(
     schema: Option<std::path::PathBuf>,
     schema_mode: SchemaMode,
 ) -> Result<ExitCode, AppError> {
-    let res = send_session_request(
-        &ctx.paths,
-        session,
-        true,
-        IpcMethod::ListTools,
-        ctx.timeout,
-        Some(&ctx.store_choice),
-    )
-    .await?;
+    let res = lookup_tool(&ctx.paths, session, &name, ctx.timeout, &ctx.store_choice).await?;
     ctx.emit_notices(&res.stderr_notices);
-    let tool = res
-        .data
-        .as_array()
-        .and_then(|arr| {
-            arr.iter()
-                .find(|t| t["name"].as_str() == Some(name.as_str()))
-        })
-        .cloned()
-        .ok_or_else(|| {
-            AppError::not_found(
-                format!("Tool `{name}` not found in session `{session}`."),
-                Some(format!(
-                    "List available tools with `tea-mcp tool list -s {session}`."
-                )),
-            )
-        })?;
+    let tool = select_tool(res.data, &name).ok_or_else(|| {
+        AppError::not_found(
+            format!("Tool `{name}` not found in session `{session}`."),
+            Some(format!(
+                "List available tools with `tea-mcp tool list -s {session}`."
+            )),
+        )
+    })?;
 
     if let Some(schema_path) = schema {
         let expected = read_json_file(&schema_path)?;
@@ -209,4 +203,14 @@ fn render_tool_call_human(val: &Value, ctx: &CommandContext) {
         let s = serde_json::to_string_pretty(val).unwrap_or_default();
         println!("{}", truncate_human(&s, &ctx.output));
     }
+}
+
+#[test]
+fn old_bridge_catalog_selects_the_first_exact_match() {
+    let data = serde_json::json!([
+        {"name": "Search"},
+        {"name": "search", "description": "first"},
+        {"name": "search", "description": "second"}
+    ]);
+    assert_eq!(select_tool(data, "search").unwrap()["description"], "first");
 }

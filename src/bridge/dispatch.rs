@@ -8,7 +8,7 @@ use crate::error::AppError;
 use crate::storage::atomic_write_bytes;
 use crate::storage::sessions::ResourceSubscriptionRecord;
 
-use super::protocol::{IpcError, IpcMethod, IpcRequest, IpcResponse, extract_resource_bytes};
+use super::protocol::{IpcError, IpcMethod, IpcResponse, WireRequest, extract_resource_bytes};
 use super::state::BridgeState;
 
 pub(crate) async fn handle_ipc_connection(
@@ -21,8 +21,11 @@ pub(crate) async fn handle_ipc_connection(
     if reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
         return;
     }
-    let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
-        Ok(req) => match dispatch_ipc(&state, req.payload).await {
+    let resp = match serde_json::from_str::<WireRequest>(line.trim()) {
+        Ok(WireRequest {
+            request: req,
+            tool_name,
+        }) => match dispatch_ipc(&state, req.payload, tool_name).await {
             Ok(data) => IpcResponse {
                 id: req.id,
                 ok: true,
@@ -146,7 +149,11 @@ async fn dispatch_resource_or_prompt(
     }
 }
 
-async fn dispatch_ipc(state: &BridgeState, method: IpcMethod) -> Result<Value, AppError> {
+async fn dispatch_ipc(
+    state: &BridgeState,
+    method: IpcMethod,
+    tool_name: Option<String>,
+) -> Result<Value, AppError> {
     match method {
         IpcMethod::Status => Ok(json!({
             "session": state.frame.session_name,
@@ -167,7 +174,13 @@ async fn dispatch_ipc(state: &BridgeState, method: IpcMethod) -> Result<Value, A
             state.upstream.set_log_level(&level).await?;
             Ok(json!({ "level": level }))
         }
-        IpcMethod::ListTools => serialize_ipc(state.upstream.list_tools().await?, "tools"),
+        IpcMethod::ListTools => match tool_name {
+            Some(name) => {
+                let tool = state.upstream.get_tool(&name).await?;
+                serialize_ipc(tool.as_slice(), "tools")
+            }
+            None => serialize_ipc(state.upstream.list_tools().await?, "tools"),
+        },
         IpcMethod::CallTool { name, arguments } => serialize_ipc(
             state.upstream.call_tool(&name, arguments).await?,
             "tool result",

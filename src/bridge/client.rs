@@ -3,10 +3,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use interprocess::local_socket::tokio::Stream;
-use interprocess::local_socket::tokio::prelude::*;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{OnceCell, Semaphore};
 
@@ -16,7 +14,8 @@ use crate::paths::AppPaths;
 use crate::storage::credentials::{SessionSecretBundle, build_credential_backend, session_slot};
 use crate::storage::sessions::{SessionRecord, SessionStatus, SessionStore, is_bridge_alive};
 
-use super::protocol::{BridgeBootstrapFrame, IpcMethod, IpcRequest, IpcResponse, to_socket_name};
+use super::ipc::{IpcCallFailure, send_raw_ipc};
+use super::protocol::{BridgeBootstrapFrame, IpcMethod, WireRequest};
 
 #[derive(Debug, Clone)]
 pub struct BridgeCallResult {
@@ -171,8 +170,7 @@ async fn wait_for_bridge_ready(
             && rec.status == SessionStatus::Live
             && let Ok(status) = send_raw_ipc(
                 &rec.ipc_endpoint,
-                true,
-                IpcMethod::Status,
+                &WireRequest::new(true, IpcMethod::Status),
                 Duration::from_secs(2),
             )
             .await
@@ -226,6 +224,46 @@ pub async fn send_session_request_with_bin(
     store_choice: Option<&CredentialStoreChoice>,
     bin_override: Option<&Path>,
 ) -> Result<BridgeCallResult, AppError> {
+    send_request(
+        paths,
+        session_name,
+        WireRequest::new(idempotent, method),
+        timeout,
+        store_choice,
+        bin_override,
+    )
+    .await
+}
+
+pub(crate) async fn lookup_tool(
+    paths: &AppPaths,
+    session_name: &str,
+    name: &str,
+    timeout: Duration,
+    store_choice: &CredentialStoreChoice,
+) -> Result<BridgeCallResult, AppError> {
+    let mut request = WireRequest::new(true, IpcMethod::ListTools);
+    request.tool_name = Some(name.to_owned());
+    send_request(
+        paths,
+        session_name,
+        request,
+        timeout,
+        Some(store_choice),
+        None,
+    )
+    .await
+}
+
+async fn send_request(
+    paths: &AppPaths,
+    session_name: &str,
+    request: WireRequest,
+    timeout: Duration,
+    store_choice: Option<&CredentialStoreChoice>,
+    bin_override: Option<&Path>,
+) -> Result<BridgeCallResult, AppError> {
+    let idempotent = request.request.idempotent;
     let store = SessionStore::new(paths.clone());
     let reg = store.load_sessions()?;
     let mut rec = reg.sessions.get(session_name).cloned().ok_or_else(|| {
@@ -257,7 +295,7 @@ pub async fn send_session_request_with_bin(
         ));
     }
 
-    match send_raw_ipc(&rec.ipc_endpoint, idempotent, method.clone(), timeout).await {
+    match send_raw_ipc(&rec.ipc_endpoint, &request, timeout).await {
         Ok(data) => Ok(BridgeCallResult {
             data,
             stderr_notices: notices,
@@ -268,7 +306,7 @@ pub async fn send_session_request_with_bin(
                 "Recovered unreachable bridge for session `{session_name}` (new instance {}).",
                 &rec.instance_id[..8.min(rec.instance_id.len())]
             ));
-            let data = send_raw_ipc(&rec.ipc_endpoint, idempotent, method, timeout)
+            let data = send_raw_ipc(&rec.ipc_endpoint, &request, timeout)
                 .await
                 .map_err(|f| f.into_app_error(session_name, idempotent))?;
             Ok(BridgeCallResult {
@@ -342,16 +380,10 @@ impl<'a> CatalogReader<'a> {
             Catalog::Resources => IpcMethod::ListResources,
             Catalog::Prompts => IpcMethod::ListPrompts,
         };
+        let request = WireRequest::new(true, method);
         if self.alive {
             let _slot = self.budget.acquire().await.ok()?;
-            match send_raw_ipc(
-                &self.record.ipc_endpoint,
-                true,
-                method.clone(),
-                self.timeout,
-            )
-            .await
-            {
+            match send_raw_ipc(&self.record.ipc_endpoint, &request, self.timeout).await {
                 Err(IpcCallFailure::PreSendConnect(_)) => {}
                 result => return result.ok(),
             }
@@ -363,9 +395,7 @@ impl<'a> CatalogReader<'a> {
             .await
             .as_ref()?;
         let _slot = self.budget.acquire().await.ok()?;
-        send_raw_ipc(endpoint, true, method, self.timeout)
-            .await
-            .ok()
+        send_raw_ipc(endpoint, &request, self.timeout).await.ok()
     }
 
     async fn recover(&self) -> Option<String> {
@@ -461,138 +491,4 @@ async fn respawn_bridge(
     )
     .await?;
     Ok(new_rec)
-}
-
-enum IpcCallFailure {
-    PreSendConnect(AppError),
-    PostSend(AppError),
-}
-
-impl IpcCallFailure {
-    fn into_app_error(self, session_name: &str, idempotent: bool) -> AppError {
-        let mut err = match self {
-            Self::PreSendConnect(e) | Self::PostSend(e) => e,
-        };
-        if !idempotent {
-            err.retryable = false;
-            if err.hint.is_none() {
-                err.hint = Some(format!(
-                    "Non-idempotent call was NOT replayed. Inspect `tea-mcp session logs {session_name}`."
-                ));
-            }
-        }
-        err
-    }
-}
-
-async fn connect_ipc_stream(endpoint: &str, timeout: Duration) -> Result<Stream, IpcCallFailure> {
-    let name = to_socket_name(endpoint).map_err(|e| {
-        IpcCallFailure::PreSendConnect(AppError::network(
-            "ipc_name",
-            format!("Invalid IPC endpoint `{endpoint}`: {e}"),
-            false,
-            None,
-        ))
-    })?;
-    tokio::time::timeout(timeout, Stream::connect(name))
-        .await
-        .map_err(|_| {
-            IpcCallFailure::PreSendConnect(AppError::network(
-                "ipc_connect_timeout",
-                "Timed out connecting to local Bridge IPC.",
-                false,
-                None,
-            ))
-        })?
-        .map_err(|e| {
-            IpcCallFailure::PreSendConnect(AppError::network(
-                "ipc_connect",
-                format!("Failed to connect to local Bridge IPC: {e}"),
-                false,
-                None,
-            ))
-        })
-}
-
-fn decode_ipc_response(resp_line: &str) -> Result<Value, IpcCallFailure> {
-    let resp: IpcResponse = serde_json::from_str(resp_line.trim()).map_err(|e| {
-        IpcCallFailure::PostSend(AppError::server(
-            format!("Malformed IPC response from Bridge: {e}"),
-            None,
-        ))
-    })?;
-    if resp.ok {
-        Ok(resp.data.unwrap_or(Value::Null))
-    } else {
-        let err = resp
-            .error
-            .map(super::protocol::IpcError::into_app_error)
-            .unwrap_or_else(|| AppError::server("Unknown Bridge error", None));
-        Err(IpcCallFailure::PostSend(err))
-    }
-}
-
-async fn send_raw_ipc(
-    endpoint: &str,
-    idempotent: bool,
-    method: IpcMethod,
-    timeout: Duration,
-) -> Result<Value, IpcCallFailure> {
-    let stream = connect_ipc_stream(endpoint, timeout).await?;
-    let req = IpcRequest {
-        id: uuid::Uuid::new_v4().to_string(),
-        idempotent,
-        payload: method,
-    };
-    let mut encoded = serde_json::to_string(&req).map_err(|e| {
-        IpcCallFailure::PreSendConnect(AppError::server(
-            format!("Failed to encode IPC request: {e}"),
-            None,
-        ))
-    })?;
-    encoded.push('\n');
-
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    write_half
-        .write_all(encoded.as_bytes())
-        .await
-        .map_err(|e| {
-            IpcCallFailure::PostSend(AppError::network(
-                "ipc_write",
-                format!("IPC write failed: {e}"),
-                false,
-                None,
-            ))
-        })?;
-    write_half.flush().await.ok();
-
-    let mut reader = BufReader::new(read_half);
-    let mut resp_line = String::new();
-    let n = tokio::time::timeout(timeout, reader.read_line(&mut resp_line))
-        .await
-        .map_err(|_| {
-            IpcCallFailure::PostSend(AppError::network(
-                "ipc_timeout",
-                "Bridge IPC request timed out waiting for response.",
-                false,
-                None,
-            ))
-        })?
-        .map_err(|e| {
-            IpcCallFailure::PostSend(AppError::network(
-                "ipc_read",
-                format!("Bridge IPC connection dropped while awaiting response: {e}"),
-                false,
-                None,
-            ))
-        })?;
-    if n == 0 {
-        return Err(IpcCallFailure::PostSend(AppError::network(
-            "ipc_eof",
-            "Bridge closed IPC connection before sending a response.",
-            false,
-            None,
-        )));
-    }
-    decode_ipc_response(&resp_line)
 }

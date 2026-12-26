@@ -11,10 +11,11 @@ use async_trait::async_trait;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientConfig, ClientRequest, CompleteRequestParams,
-    CompleteResult, GetPromptRequestParams, GetPromptResult, Implementation, PingRequest, Prompt,
-    ProtocolVersion, ReadResourceRequestParams, ReadResourceResult, RequestMetaObject, Resource,
-    ResourceTemplate, ResourceUpdatedNotificationParam, SubscribeRequestParams, SubscriptionFilter,
-    Tool, UnsubscribeRequestParams,
+    CompleteResult, DEFAULT_LIST_ALL_MAX_PAGES, GetPromptRequestParams, GetPromptResult,
+    Implementation, PaginatedRequestParams, PingRequest, Prompt, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResult, RequestMetaObject, Resource, ResourceTemplate,
+    ResourceUpdatedNotificationParam, SubscribeRequestParams, SubscriptionFilter, Tool,
+    UnsubscribeRequestParams,
 };
 use rmcp::service::{NotificationContext, Peer, RoleClient, RunningService, ServiceError};
 use rmcp::transport::auth::AuthorizationManager;
@@ -74,6 +75,14 @@ pub trait McpUpstream: Send + Sync {
     async fn ping(&self) -> Result<u64, AppError>;
     async fn set_log_level(&self, level: &str) -> Result<(), AppError>;
     async fn list_tools(&self) -> Result<Vec<Tool>, AppError>;
+    /// Return the first exact match in catalog order.
+    async fn get_tool(&self, name: &str) -> Result<Option<Tool>, AppError> {
+        Ok(self
+            .list_tools()
+            .await?
+            .into_iter()
+            .find(|tool| tool.name == name))
+    }
     async fn call_tool(
         &self,
         name: &str,
@@ -236,6 +245,31 @@ impl McpUpstream for RmcpClient {
 
     async fn list_tools(&self) -> Result<Vec<Tool>, AppError> {
         tokio::time::timeout(self.timeout, self.peer.list_all_tools())
+            .await
+            .map_err(|_| timeout_err("tools/list", false))?
+            .map_err(|e| self.map_service_err(e, false))
+    }
+
+    async fn get_tool(&self, name: &str) -> Result<Option<Tool>, AppError> {
+        let lookup = async {
+            let mut cursor = None;
+            for _ in 0..DEFAULT_LIST_ALL_MAX_PAGES {
+                let params = PaginatedRequestParams::default().with_cursor(cursor);
+                let page = self.peer.list_tools(Some(params)).await?;
+                if let Some(tool) = page.tools.into_iter().find(|tool| tool.name == name) {
+                    return Ok(Some(tool));
+                }
+                // Cursors are opaque; even an empty string denotes another page.
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    return Ok(None);
+                }
+            }
+            Err(ServiceError::ListPaginationExceeded {
+                max_pages: DEFAULT_LIST_ALL_MAX_PAGES,
+            })
+        };
+        tokio::time::timeout(self.timeout, lookup)
             .await
             .map_err(|_| timeout_err("tools/list", false))?
             .map_err(|e| self.map_service_err(e, false))

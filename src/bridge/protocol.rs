@@ -100,6 +100,45 @@ pub struct IpcRequest {
     pub payload: IpcMethod,
 }
 
+/// Older bridges ignore the optional list filter and return the full array.
+#[derive(Serialize, Deserialize)]
+pub(super) struct WireRequest {
+    #[serde(flatten)]
+    pub request: IpcRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+}
+
+impl WireRequest {
+    pub fn new(idempotent: bool, payload: IpcMethod) -> Self {
+        Self {
+            request: IpcRequest {
+                id: uuid::Uuid::new_v4().to_string(),
+                idempotent,
+                payload,
+            },
+            tool_name: None,
+        }
+    }
+}
+
+#[test]
+fn list_tools_wire_format_is_compatible_in_both_directions() {
+    let old = r#"{"id":"1","idempotent":true,"payload":{"method":"list_tools"}}"#;
+    let mut req: WireRequest = serde_json::from_str(old).unwrap();
+    assert!(req.tool_name.is_none());
+    assert_eq!(
+        serde_json::to_value(&req).unwrap(),
+        serde_json::from_str::<Value>(old).unwrap()
+    );
+    req.tool_name = Some("search".into());
+    let filtered = serde_json::to_value(req).unwrap();
+    assert_eq!(filtered["tool_name"], "search");
+    let legacy: IpcRequest = serde_json::from_value(filtered).unwrap();
+    assert!(legacy.idempotent);
+    assert!(matches!(legacy.payload, IpcMethod::ListTools));
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcError {
     pub code: u8,
