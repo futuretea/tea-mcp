@@ -3089,6 +3089,7 @@ dependencies = [
  "rmcp",
  "rustix",
  "rustls",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.10.9",
