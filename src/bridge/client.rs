@@ -8,6 +8,7 @@ use interprocess::local_socket::tokio::prelude::*;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::cli::args::CredentialStoreChoice;
 use crate::error::{AppError, ExitStatus, redact_text};
@@ -37,6 +38,17 @@ pub async fn spawn_bridge_detached_with_bin(
     wait_timeout: Duration,
     bin_override: Option<&Path>,
 ) -> Result<(SessionRecord, u32), AppError> {
+    let (record, pid, _) =
+        spawn_bridge_with_status(paths, frame, wait_timeout, bin_override).await?;
+    Ok((record, pid))
+}
+
+pub(crate) async fn spawn_bridge_with_status(
+    paths: &AppPaths,
+    frame: &BridgeBootstrapFrame,
+    wait_timeout: Duration,
+    bin_override: Option<&Path>,
+) -> Result<(SessionRecord, u32, Value), AppError> {
     let exe = match bin_override {
         Some(p) => p.to_path_buf(),
         None => std::env::current_exe().map_err(|e| {
@@ -144,7 +156,7 @@ async fn wait_for_bridge_ready(
     frame: &BridgeBootstrapFrame,
     pid: u32,
     wait_timeout: Duration,
-) -> Result<(SessionRecord, u32), AppError> {
+) -> Result<(SessionRecord, u32, Value), AppError> {
     let store = SessionStore::new(paths.clone());
     let deadline = Instant::now() + wait_timeout;
     let secrets = frame.collect_secrets();
@@ -157,16 +169,15 @@ async fn wait_for_bridge_ready(
             && let Some(rec) = reg.sessions.get(&frame.session_name)
             && rec.instance_id == frame.instance_id
             && rec.status == SessionStatus::Live
-            && send_raw_ipc(
+            && let Ok(status) = send_raw_ipc(
                 &rec.ipc_endpoint,
                 true,
                 IpcMethod::Status,
                 Duration::from_secs(2),
             )
             .await
-            .is_ok()
         {
-            return Ok((rec.clone(), pid));
+            return Ok((rec.clone(), pid, status));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -266,6 +277,121 @@ pub async fn send_session_request_with_bin(
             })
         }
         Err(failure) => Err(failure.into_app_error(session_name, idempotent)),
+    }
+}
+
+// Recovery needs more descriptors than a single IPC read (child pipes and readiness).
+const RECOVERY_SLOTS: u32 = 4;
+
+pub(crate) fn catalog_io_budget() -> Semaphore {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Resource, getrlimit};
+
+        // Leave half the limit for the runtime, inherited files and liveness probes.
+        if let Some(limit) = getrlimit(Resource::Nofile).current {
+            let slots = usize::try_from(limit / 2).unwrap_or(usize::MAX);
+            return Semaphore::new(slots.clamp(RECOVERY_SLOTS as usize, Semaphore::MAX_PERMITS));
+        }
+    }
+    Semaphore::new(Semaphore::MAX_PERMITS)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Catalog {
+    Tools,
+    Instructions,
+    Resources,
+    Prompts,
+}
+
+/// One best-effort search against a single session, never shared across commands.
+pub(crate) struct CatalogReader<'a> {
+    paths: &'a AppPaths,
+    record: &'a SessionRecord,
+    timeout: Duration,
+    store_choice: &'a CredentialStoreChoice,
+    alive: bool,
+    budget: &'a Semaphore,
+    recovery: OnceCell<Option<String>>,
+}
+
+impl<'a> CatalogReader<'a> {
+    pub(crate) fn new(
+        paths: &'a AppPaths,
+        record: &'a SessionRecord,
+        timeout: Duration,
+        store_choice: &'a CredentialStoreChoice,
+        budget: &'a Semaphore,
+    ) -> Self {
+        Self {
+            paths,
+            record,
+            timeout,
+            store_choice,
+            alive: is_bridge_alive(Path::new(&record.bridge_lock_path)),
+            budget,
+            recovery: OnceCell::new(),
+        }
+    }
+
+    pub(crate) async fn read(&self, catalog: Catalog) -> Option<Value> {
+        let method = match catalog {
+            Catalog::Tools => IpcMethod::ListTools,
+            Catalog::Instructions => IpcMethod::Status,
+            Catalog::Resources => IpcMethod::ListResources,
+            Catalog::Prompts => IpcMethod::ListPrompts,
+        };
+        if self.alive {
+            let _slot = self.budget.acquire().await.ok()?;
+            match send_raw_ipc(
+                &self.record.ipc_endpoint,
+                true,
+                method.clone(),
+                self.timeout,
+            )
+            .await
+            {
+                Err(IpcCallFailure::PreSendConnect(_)) => {}
+                result => return result.ok(),
+            }
+        }
+        // Share both success and failure. Never retry a request after sending it.
+        let endpoint = self
+            .recovery
+            .get_or_init(|| self.recover())
+            .await
+            .as_ref()?;
+        let _slot = self.budget.acquire().await.ok()?;
+        send_raw_ipc(endpoint, true, method, self.timeout)
+            .await
+            .ok()
+    }
+
+    async fn recover(&self) -> Option<String> {
+        // No read permit is held while waiting for recovery, even on pre-send failure.
+        let _slots = self.budget.acquire_many(RECOVERY_SLOTS).await.ok()?;
+        // A close or replacement may have happened since the search began.
+        let mut registry = SessionStore::new(self.paths.clone()).load_sessions().ok()?;
+        let current = registry.sessions.remove(&self.record.name)?;
+        if current.status == SessionStatus::Closed {
+            return None;
+        }
+        if current.instance_id != self.record.instance_id
+            && is_bridge_alive(Path::new(&current.bridge_lock_path))
+        {
+            return Some(current.ipc_endpoint);
+        }
+        respawn_bridge(
+            self.paths,
+            &current,
+            self.timeout,
+            Some(self.store_choice),
+            None,
+        )
+        .await
+        .ok()
+        .map(|rec| rec.ipc_endpoint)
     }
 }
 

@@ -1,21 +1,22 @@
 use std::io;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::CommandFactory;
 use clap_complete::Shell;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::bridge::client::send_session_request;
-use crate::bridge::protocol::IpcMethod;
+use crate::bridge::client::{Catalog, CatalogReader, catalog_io_budget};
 use crate::cli::args::CredentialStoreChoice;
 use crate::cli::{Cli, GrepArgs};
 use crate::error::{AppError, ExitStatus};
 use crate::output::format_timestamp;
 use crate::paths::AppPaths;
-use crate::storage::sessions::{SessionStatus, SessionStore};
+use crate::storage::sessions::{SessionRecord, SessionStatus, SessionStore};
 
 use super::CommandContext;
 use super::auth::profile_to_json;
@@ -92,22 +93,38 @@ struct GrepScope {
     prompts: bool,
 }
 
-async fn grep_list_items(
-    paths: &AppPaths,
-    session: &str,
-    method: IpcMethod,
-    timeout: Duration,
-    store_choice: &CredentialStoreChoice,
+impl GrepScope {
+    fn from_args(args: &GrepArgs) -> Self {
+        let all = !(args.tools || args.instructions || args.resources || args.prompts);
+        Self {
+            tools: all || args.tools,
+            instructions: all || args.instructions,
+            resources: all || args.resources,
+            prompts: all || args.prompts,
+        }
+    }
+}
+
+async fn grep_catalog(
+    reader: &CatalogReader<'_>,
+    catalog: Catalog,
+    enabled: bool,
     matcher: &Regex,
 ) -> Vec<Value> {
-    let is_resource = matches!(method, IpcMethod::ListResources);
-    let is_tool = matches!(method, IpcMethod::ListTools);
-    let Ok(res) =
-        send_session_request(paths, session, true, method, timeout, Some(store_choice)).await
-    else {
+    if !enabled {
+        return Vec::new();
+    }
+    let Some(data) = reader.read(catalog).await else {
         return Vec::new();
     };
-    let Value::Array(mut items) = res.data else {
+    if matches!(catalog, Catalog::Instructions) {
+        return data["serverInfo"]["instructions"]
+            .as_str()
+            .filter(|text| matcher.is_match(text))
+            .map(|text| vec![Value::String(text.to_owned())])
+            .unwrap_or_default();
+    }
+    let Value::Array(mut items) = data else {
         return Vec::new();
     };
 
@@ -115,7 +132,7 @@ async fn grep_list_items(
     let mut text = String::new();
     items.retain_mut(|item| {
         text.clear();
-        if is_resource {
+        if matches!(catalog, Catalog::Resources) {
             text.push_str(item["uri"].as_str().unwrap_or_default());
             text.push(' ');
         }
@@ -125,7 +142,7 @@ async fn grep_list_items(
         if !matcher.is_match(&text) {
             return false;
         }
-        if is_tool {
+        if matches!(catalog, Catalog::Tools) {
             *item = json!({ "name": item["name"], "description": item["description"] });
         }
         true
@@ -135,86 +152,22 @@ async fn grep_list_items(
     items
 }
 
-async fn grep_instructions(
-    paths: &AppPaths,
-    session: &str,
-    timeout: Duration,
-    store_choice: &CredentialStoreChoice,
-    matcher: &Regex,
-) -> Vec<Value> {
-    let Ok(res) = send_session_request(
-        paths,
-        session,
-        true,
-        IpcMethod::Status,
-        timeout,
-        Some(store_choice),
-    )
-    .await
-    else {
-        return Vec::new();
-    };
-    res.data
-        .get("serverInfo")
-        .and_then(|v| v.get("instructions"))
-        .and_then(|v| v.as_str())
-        .filter(|inst| matcher.is_match(inst))
-        .map(|inst| vec![Value::String(inst.to_string())])
-        .unwrap_or_default()
-}
-
 async fn grep_single_session(
     paths: AppPaths,
-    session: String,
+    session: SessionRecord,
     timeout: Duration,
     store_choice: CredentialStoreChoice,
     matcher: Regex,
     scope: GrepScope,
+    budget: Arc<Semaphore>,
 ) -> Option<Value> {
-    let matched_tools = if scope.tools {
-        grep_list_items(
-            &paths,
-            &session,
-            IpcMethod::ListTools,
-            timeout,
-            &store_choice,
-            &matcher,
-        )
-        .await
-    } else {
-        Vec::new()
-    };
-    let matched_instructions = if scope.instructions {
-        grep_instructions(&paths, &session, timeout, &store_choice, &matcher).await
-    } else {
-        Vec::new()
-    };
-    let matched_resources = if scope.resources {
-        grep_list_items(
-            &paths,
-            &session,
-            IpcMethod::ListResources,
-            timeout,
-            &store_choice,
-            &matcher,
-        )
-        .await
-    } else {
-        Vec::new()
-    };
-    let matched_prompts = if scope.prompts {
-        grep_list_items(
-            &paths,
-            &session,
-            IpcMethod::ListPrompts,
-            timeout,
-            &store_choice,
-            &matcher,
-        )
-        .await
-    } else {
-        Vec::new()
-    };
+    let reader = CatalogReader::new(&paths, &session, timeout, &store_choice, &budget);
+    let (matched_tools, matched_instructions, matched_resources, matched_prompts) = tokio::join!(
+        grep_catalog(&reader, Catalog::Tools, scope.tools, &matcher),
+        grep_catalog(&reader, Catalog::Instructions, scope.instructions, &matcher),
+        grep_catalog(&reader, Catalog::Resources, scope.resources, &matcher),
+        grep_catalog(&reader, Catalog::Prompts, scope.prompts, &matcher),
+    );
 
     let count = matched_tools.len()
         + matched_instructions.len()
@@ -222,7 +175,7 @@ async fn grep_single_session(
         + matched_prompts.len();
     (count > 0).then(|| {
         [
-            ("session", Value::String(session)),
+            ("session", Value::String(session.name)),
             ("tools", Value::Array(matched_tools)),
             ("instructions", Value::Array(matched_instructions)),
             ("resources", Value::Array(matched_resources)),
@@ -257,39 +210,37 @@ fn render_grep_human(matches: &[Value]) {
     }
 }
 
-fn resolve_grep_sessions(ctx: &CommandContext) -> Result<Vec<String>, AppError> {
-    if let Some(s) = &ctx.session_flag {
-        return Ok(vec![s.clone()]);
+fn resolve_grep_sessions(ctx: &CommandContext) -> Result<Vec<SessionRecord>, AppError> {
+    let registry = SessionStore::new(ctx.paths.clone()).load_sessions();
+    if let Some(name) = &ctx.session_flag {
+        // As with other per-session failures, an unavailable explicit target yields no matches.
+        return Ok(registry
+            .ok()
+            .and_then(|mut reg| reg.sessions.remove(name))
+            .into_iter()
+            .collect());
     }
-    let store = SessionStore::new(ctx.paths.clone());
-    let reg = store.load_sessions()?;
-    Ok(reg
+    Ok(registry?
         .sessions
-        .values()
+        .into_values()
         .filter(|r| r.status != SessionStatus::Closed)
-        .map(|r| r.name.clone())
         .collect())
 }
 
 pub async fn run_grep(ctx: &CommandContext, args: GrepArgs) -> Result<ExitCode, AppError> {
     let matcher = build_matcher(&args.pattern, args.regex, args.case_sensitive)?;
-    let any_filter = args.tools || args.instructions || args.resources || args.prompts;
-    let scope = GrepScope {
-        tools: !any_filter || args.tools,
-        instructions: !any_filter || args.instructions,
-        resources: !any_filter || args.resources,
-        prompts: !any_filter || args.prompts,
-    };
-
+    let scope = GrepScope::from_args(&args);
+    let budget = Arc::new(catalog_io_budget());
     let mut join_set = JoinSet::new();
-    for s in resolve_grep_sessions(ctx)? {
+    for session in resolve_grep_sessions(ctx)? {
         join_set.spawn(grep_single_session(
             ctx.paths.clone(),
-            s,
+            session,
             ctx.timeout,
             ctx.store_choice.clone(),
             matcher.clone(),
             scope,
+            Arc::clone(&budget),
         ));
     }
 

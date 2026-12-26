@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use crate::auth::canonical_profile_key;
-use crate::bridge::client::{send_session_request, spawn_bridge_detached};
+use crate::bridge::client::{send_session_request, spawn_bridge_with_status};
 use crate::bridge::protocol::{BridgeBootstrapFrame, IpcMethod};
 use crate::cli::SessionConnectArgs;
 use crate::cli::args::{format_host_port, parse_proxy_bind};
@@ -12,7 +12,7 @@ use crate::error::{AppError, RedactedSecret};
 use crate::storage::credentials::{
     CredentialBackend, SessionSecretBundle, build_credential_backend, session_slot,
 };
-use crate::storage::sessions::{ProfilesRegistry, SessionStore, SessionTargetSpec};
+use crate::storage::sessions::{ProfilesRegistry, SessionRecord, SessionStore, SessionTargetSpec};
 
 use super::session::{format_proxy_url, format_target};
 use super::{CommandContext, read_secret_from_stdin};
@@ -187,71 +187,62 @@ async fn connect_single_target(
         credential_store_choice: Some(ctx.store_choice.clone()),
     };
 
-    let (rec, _pid) = match spawn_bridge_detached(&ctx.paths, &frame, ctx.timeout).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            if wrote_secret {
-                let backend = cred_backend.get_or_insert_with(|| {
-                    build_credential_backend(ctx.paths.clone(), &ctx.store_choice)
-                });
-                let _ = backend.delete_secret(&session_slot(&session_name));
+    let (rec, _, status) =
+        match spawn_bridge_with_status(&ctx.paths, &frame, ctx.timeout, None).await {
+            Ok(ready) => ready,
+            Err(err) => {
+                if wrote_secret {
+                    let backend = cred_backend.get_or_insert_with(|| {
+                        build_credential_backend(ctx.paths.clone(), &ctx.store_choice)
+                    });
+                    let _ = backend.delete_secret(&session_slot(&session_name));
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-    };
-    collect_connected_summary(ctx, &rec).await
+        };
+    Ok(collect_connected_summary(ctx, &rec, &status).await)
 }
 
 async fn collect_connected_summary(
     ctx: &CommandContext,
-    rec: &crate::storage::sessions::SessionRecord,
-) -> Result<Value, AppError> {
-    let status_res = send_session_request(
-        &ctx.paths,
-        &rec.name,
-        true,
-        IpcMethod::Status,
-        ctx.timeout,
-        Some(&ctx.store_choice),
-    )
-    .await
-    .ok();
-    let tools_count = send_session_request(
-        &ctx.paths,
-        &rec.name,
-        true,
-        IpcMethod::ListTools,
-        ctx.timeout,
-        Some(&ctx.store_choice),
-    )
-    .await
-    .ok()
-    .and_then(|r| r.data.as_array().map(Vec::len))
-    .unwrap_or(0);
-
+    rec: &SessionRecord,
+    status: &Value,
+) -> Value {
     let (transport, target_display) = format_target(&rec.target);
     let proxy_url = rec.proxy_bind.as_deref().map(format_proxy_url);
-    let server_info = status_res
-        .as_ref()
-        .and_then(|r| r.data.get("serverInfo").cloned())
-        .unwrap_or(Value::Null);
-    let capabilities = server_info
-        .get("capabilities")
-        .cloned()
-        .unwrap_or(Value::Null);
-
-    Ok(json!({
+    let server_info = &status["serverInfo"];
+    let mut summary = json!({
         "name": rec.name,
         "status": "live",
         "transport": transport,
         "target": target_display,
         "protocolVersion": rec.protocol_version,
         "serverInfo": server_info,
-        "capabilities": capabilities,
+        "capabilities": server_info["capabilities"],
         "profile": rec.profile,
         "proxyUrl": proxy_url,
-        "toolCount": tools_count,
-    }))
+    });
+    if ctx
+        .output
+        .fields
+        .as_deref()
+        .is_none_or(|fields| fields.is_empty() || fields.iter().any(|field| field == "toolCount"))
+    {
+        let count = send_session_request(
+            &ctx.paths,
+            &rec.name,
+            true,
+            IpcMethod::ListTools,
+            ctx.timeout,
+            Some(&ctx.store_choice),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.data.as_array().map(Vec::len))
+        .unwrap_or(0);
+        summary["toolCount"] = Value::from(count);
+    }
+    summary
 }
 
 pub(super) async fn run_connect(

@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 use std::path::Path;
 use std::process::{Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::extract::Request;
@@ -27,9 +27,28 @@ use rmcp::transport::streamable_http_server::{
 use serde_json::{Map, Value, json};
 use tokio::sync::{RwLock, broadcast};
 
+#[derive(Default)]
+pub struct CatalogProbe {
+    pub discoveries: AtomicUsize,
+    pub tool_lists: AtomicUsize,
+    pub rendezvous: OnceLock<tokio::sync::Barrier>,
+}
+
+impl CatalogProbe {
+    async fn on_list(&self) -> Result<(), McpError> {
+        if let Some(barrier) = self.rendezvous.get() {
+            tokio::time::timeout(std::time::Duration::from_secs(5), barrier.wait())
+                .await
+                .map_err(|_| McpError::internal_error("Catalog reads did not overlap", None))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct E2eMcpServer {
     pub modern: bool,
+    catalog: Arc<CatalogProbe>,
     pub resource_body: Arc<RwLock<String>>,
     pub updates: broadcast::Sender<String>,
     pub create_item_calls: Arc<AtomicUsize>,
@@ -69,6 +88,7 @@ impl ServerHandler for E2eMcpServer {
         &self,
         _context: RequestContext<RoleServer>,
     ) -> Result<DiscoverResult, McpError> {
+        self.catalog.discoveries.fetch_add(1, Ordering::SeqCst);
         if self.modern {
             Ok(DiscoverResult::from_server_info(
                 self.supported_protocol_versions().into_owned(),
@@ -84,6 +104,8 @@ impl ServerHandler for E2eMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        self.catalog.tool_lists.fetch_add(1, Ordering::SeqCst);
+        self.catalog.on_list().await?;
         let search_schema: Map<String, Value> = serde_json::from_value(json!({
             "type": "object",
             "properties": { "query": { "type": "string" } },
@@ -158,6 +180,7 @@ impl ServerHandler for E2eMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
+        self.catalog.on_list().await?;
         Ok(ListResourcesResult::with_all_items(vec![Resource::new(
             "file:///readme.txt",
             "readme",
@@ -188,6 +211,7 @@ impl ServerHandler for E2eMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
+        self.catalog.on_list().await?;
         Ok(ListPromptsResult::with_all_items(vec![Prompt::new(
             "greet",
             Some("Greet someone"),
@@ -280,6 +304,7 @@ impl ServerHandler for E2eMcpServer {
 
 pub struct SpawnedMcp {
     pub url: String,
+    pub catalog: Arc<CatalogProbe>,
     pub resource_body: Arc<RwLock<String>>,
     pub updates: broadcast::Sender<String>,
     pub create_item_calls: Arc<AtomicUsize>,
@@ -293,8 +318,10 @@ pub async fn spawn_mcp_server(
     let resource_body = Arc::new(RwLock::new("initial-readme-bytes".to_string()));
     let (updates, _) = broadcast::channel(16);
     let create_item_calls = Arc::new(AtomicUsize::new(0));
+    let catalog = Arc::new(CatalogProbe::default());
     let server = E2eMcpServer {
         modern,
+        catalog: Arc::clone(&catalog),
         resource_body: Arc::clone(&resource_body),
         updates: updates.clone(),
         create_item_calls: Arc::clone(&create_item_calls),
@@ -330,6 +357,7 @@ pub async fn spawn_mcp_server(
     });
     SpawnedMcp {
         url: format!("http://127.0.0.1:{}/mcp", addr.port()),
+        catalog,
         resource_body,
         updates,
         create_item_calls,
@@ -355,6 +383,7 @@ pub async fn spawn_oauth_mcp_server() -> SpawnedOAuthMcp {
 
     let server = E2eMcpServer {
         modern: true,
+        catalog: Arc::default(),
         resource_body: Arc::new(RwLock::new("oauth-readme".into())),
         updates: broadcast::channel(8).0,
         create_item_calls: Arc::new(AtomicUsize::new(0)),

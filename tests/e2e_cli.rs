@@ -1,4 +1,6 @@
 mod common;
+#[path = "e2e_cli/discovery.rs"]
+mod discovery;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,6 +41,12 @@ async fn s1_agent_progressive_discovery_and_tool_call() {
     );
     let conn_json: Value = serde_json::from_slice(&conn.stdout).unwrap();
     assert_eq!(conn_json["name"], "demo");
+    assert_eq!(conn_json["toolCount"], 4);
+    assert_eq!(
+        conn_json["capabilities"],
+        conn_json["serverInfo"]["capabilities"]
+    );
+    assert_eq!(srv.catalog.tool_lists.load(Ordering::SeqCst), 1);
 
     // 3. grep "search" --json --fields session,tools
     let grep = run_cli(
