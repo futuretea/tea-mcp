@@ -48,7 +48,7 @@ async fn run_resource_list(ctx: &CommandContext, session: &str) -> Result<(), Ap
     if ctx.output.json {
         ctx.emit_json(res.data, RESOURCE_FIELDS)?;
     } else {
-        for r in res.data.as_array().cloned().unwrap_or_default() {
+        for r in res.data.as_array().into_iter().flatten() {
             println!(
                 "{} ({})",
                 r["uri"].as_str().unwrap_or(""),
@@ -73,7 +73,7 @@ async fn run_resource_templates(ctx: &CommandContext, session: &str) -> Result<(
     if ctx.output.json {
         ctx.emit_json(res.data, TEMPLATE_FIELDS)?;
     } else {
-        for t in res.data.as_array().cloned().unwrap_or_default() {
+        for t in res.data.as_array().into_iter().flatten() {
             println!(
                 "{} ({})",
                 t["uriTemplate"].as_str().unwrap_or(""),
@@ -103,7 +103,7 @@ async fn run_resource_read(
     ctx.emit_notices(&res.stderr_notices);
 
     if let Some(out_path) = output {
-        let parsed: ReadResourceResult = serde_json::from_value(res.data.clone())
+        let parsed: ReadResourceResult = serde_json::from_value(res.data)
             .map_err(|e| AppError::server(format!("Invalid resource response: {e}"), None))?;
         let bytes = extract_resource_bytes(&parsed);
         atomic_write_bytes(&out_path, &bytes, false)?;

@@ -56,19 +56,28 @@ fn entry_matches_cutoff(entry: &BridgeLogEntry, cutoff: Option<DateTime<Utc>>) -
         .unwrap_or(false)
 }
 
+fn tail_entries(content: &str, cutoff: Option<DateTime<Utc>>, limit: usize) -> Vec<BridgeLogEntry> {
+    let mut entries: Vec<_> = content
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|entry| entry_matches_cutoff(entry, cutoff))
+        .take(limit)
+        .collect();
+    entries.reverse();
+    entries
+}
+
 fn collect_new_log_lines<'a>(content: &'a str, seen_lines: &mut usize) -> Vec<&'a str> {
-    let lines: Vec<&str> = content.lines().collect();
-    // Handle 4 MiB log rotation cleanly
-    if lines.len() < *seen_lines {
+    let mut lines = content.lines();
+    // A shorter file means the log rotated. Start again at its first line.
+    if *seen_lines > 0 && lines.nth(*seen_lines - 1).is_none() {
         *seen_lines = 0;
+        lines = content.lines();
     }
-    if lines.len() > *seen_lines {
-        let delta = lines[*seen_lines..].to_vec();
-        *seen_lines = lines.len();
-        delta
-    } else {
-        Vec::new()
-    }
+    let delta: Vec<_> = lines.collect();
+    *seen_lines += delta.len();
+    delta
 }
 
 pub async fn run_logs(ctx: &CommandContext, args: SessionLogsArgs) -> Result<(), AppError> {
@@ -79,15 +88,7 @@ pub async fn run_logs(ctx: &CommandContext, args: SessionLogsArgs) -> Result<(),
     let session = ctx.resolve_session(args.name.as_deref())?;
     let log_path = ctx.paths.session_log_file(&session);
     let content = std::fs::read_to_string(&log_path).unwrap_or_default();
-    let total_lines = content.lines().count();
-    let mut entries: Vec<BridgeLogEntry> = content
-        .lines()
-        .filter_map(|l| serde_json::from_str::<BridgeLogEntry>(l).ok())
-        .filter(|e| entry_matches_cutoff(e, cutoff))
-        .collect();
-    if entries.len() > args.lines {
-        entries = entries.split_off(entries.len() - args.lines);
-    }
+    let entries = tail_entries(&content, cutoff, args.lines);
     if ctx.output.json {
         let val = serde_json::to_value(&entries)
             .map_err(|e| AppError::server(format!("Serialize logs failed: {e}"), None))?;
@@ -98,7 +99,9 @@ pub async fn run_logs(ctx: &CommandContext, args: SessionLogsArgs) -> Result<(),
         }
     }
     if args.follow {
-        let mut seen_lines = total_lines;
+        let mut seen_lines = content.lines().count();
+        drop(content);
+        drop(entries);
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let next = std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -146,6 +149,22 @@ mod tests {
                 "`{bad}` must fail with usage exit code 1"
             );
         }
+    }
+
+    #[test]
+    fn tail_limits_valid_matches_in_file_order_even_with_out_of_order_timestamps() {
+        let content = r#"{"timestamp":"2026-12-14T19:00:00Z","level":"info","message":"earlier"}
+{"timestamp":"2026-12-14T18:00:00Z","level":"info","message":"at cutoff"}
+{"timestamp":"2026-12-14T17:59:59Z","level":"info","message":"too old"}
+invalid json
+{"timestamp":"2026-12-14T18:01:00Z","level":"info","message":"last"}"#;
+        let cutoff = parse_since_cutoff("2026-12-14T18:00:00Z").unwrap();
+        let entries = tail_entries(content, Some(cutoff), 2);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].message, "at cutoff");
+        assert_eq!(entries[1].message, "last");
+        assert!(tail_entries(content, None, 0).is_empty());
+        assert_eq!(tail_entries(content, None, usize::MAX).len(), 4);
     }
 
     #[test]

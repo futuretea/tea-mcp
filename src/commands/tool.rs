@@ -59,7 +59,7 @@ async fn run_tool_list(
     if ctx.output.json {
         ctx.emit_json(res.data, TOOL_FIELDS)?;
     } else {
-        for t in res.data.as_array().cloned().unwrap_or_default() {
+        for t in res.data.as_array().into_iter().flatten() {
             let name = t["name"].as_str().unwrap_or("");
             let desc = t["description"].as_str().unwrap_or("");
             let line = if full {

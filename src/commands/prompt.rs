@@ -39,7 +39,7 @@ async fn run_prompt_list(ctx: &CommandContext, session: &str) -> Result<(), AppE
     if ctx.output.json {
         ctx.emit_json(res.data, PROMPT_FIELDS)?;
     } else {
-        for p in res.data.as_array().cloned().unwrap_or_default() {
+        for p in res.data.as_array().into_iter().flatten() {
             println!(
                 "{} - {}",
                 p["name"].as_str().unwrap_or(""),

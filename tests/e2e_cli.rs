@@ -59,6 +59,31 @@ async fn s1_agent_progressive_discovery_and_tool_call() {
         "--fields must project strictly"
     );
     assert_eq!(arr[0]["tools"][0]["name"], "search-docs");
+    assert_eq!(
+        arr[0]["tools"],
+        serde_json::json!([{"name": "search-docs", "description": "Search documentation"}])
+    );
+
+    // Matches can span adjacent fields; resources include the URI before the name.
+    let mixed = run_cli(
+        home.path(),
+        None,
+        &[
+            "grep",
+            "-E",
+            "^search-docs Search|^file:///readme[.]txt readme |^greet Greet",
+            "--json",
+        ],
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(mixed.status.code(), Some(0));
+    let mixed: Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    assert_eq!(mixed[0]["tools"], arr[0]["tools"]);
+    assert_eq!(mixed[0]["resources"][0]["uri"], "file:///readme.txt");
+    assert_eq!(mixed[0]["prompts"][0]["description"], "Greet someone");
+    assert_eq!(mixed[0]["instructions"], serde_json::json!([]));
 
     // 4. tool get -s demo search-docs --json --fields name,inputSchema
     let get = run_cli(

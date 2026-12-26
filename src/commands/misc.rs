@@ -92,33 +92,47 @@ struct GrepScope {
     prompts: bool,
 }
 
-async fn grep_list_items<F>(
+async fn grep_list_items(
     paths: &AppPaths,
     session: &str,
     method: IpcMethod,
     timeout: Duration,
     store_choice: &CredentialStoreChoice,
     matcher: &Regex,
-    extract: F,
-) -> Vec<Value>
-where
-    F: Fn(&Value) -> (String, Value),
-{
+) -> Vec<Value> {
+    let is_resource = matches!(method, IpcMethod::ListResources);
+    let is_tool = matches!(method, IpcMethod::ListTools);
     let Ok(res) =
         send_session_request(paths, session, true, method, timeout, Some(store_choice)).await
     else {
         return Vec::new();
     };
-    res.data
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|item| {
-            let (hay, mapped) = extract(&item);
-            matcher.is_match(&hay).then_some(mapped)
-        })
-        .collect()
+    let Value::Array(mut items) = res.data else {
+        return Vec::new();
+    };
+
+    // Keep the spaces between fields: a regex can match across field boundaries.
+    let mut text = String::new();
+    items.retain_mut(|item| {
+        text.clear();
+        if is_resource {
+            text.push_str(item["uri"].as_str().unwrap_or_default());
+            text.push(' ');
+        }
+        text.push_str(item["name"].as_str().unwrap_or_default());
+        text.push(' ');
+        text.push_str(item["description"].as_str().unwrap_or_default());
+        if !matcher.is_match(&text) {
+            return false;
+        }
+        if is_tool {
+            *item = json!({ "name": item["name"], "description": item["description"] });
+        }
+        true
+    });
+    // Sparse matches stay in memory until all sessions have finished searching.
+    items.shrink_to_fit();
+    items
 }
 
 async fn grep_instructions(
@@ -149,37 +163,6 @@ async fn grep_instructions(
         .unwrap_or_default()
 }
 
-fn extract_tool_match(t: &Value) -> (String, Value) {
-    let hay = format!(
-        "{} {}",
-        t["name"].as_str().unwrap_or(""),
-        t["description"].as_str().unwrap_or("")
-    );
-    (
-        hay,
-        json!({ "name": t["name"], "description": t["description"] }),
-    )
-}
-
-fn extract_resource_match(r: &Value) -> (String, Value) {
-    let hay = format!(
-        "{} {} {}",
-        r["uri"].as_str().unwrap_or(""),
-        r["name"].as_str().unwrap_or(""),
-        r["description"].as_str().unwrap_or("")
-    );
-    (hay, r.clone())
-}
-
-fn extract_prompt_match(p: &Value) -> (String, Value) {
-    let hay = format!(
-        "{} {}",
-        p["name"].as_str().unwrap_or(""),
-        p["description"].as_str().unwrap_or("")
-    );
-    (hay, p.clone())
-}
-
 async fn grep_single_session(
     paths: AppPaths,
     session: String,
@@ -196,7 +179,6 @@ async fn grep_single_session(
             timeout,
             &store_choice,
             &matcher,
-            extract_tool_match,
         )
         .await
     } else {
@@ -215,7 +197,6 @@ async fn grep_single_session(
             timeout,
             &store_choice,
             &matcher,
-            extract_resource_match,
         )
         .await
     } else {
@@ -229,7 +210,6 @@ async fn grep_single_session(
             timeout,
             &store_choice,
             &matcher,
-            extract_prompt_match,
         )
         .await
     } else {
@@ -241,35 +221,37 @@ async fn grep_single_session(
         + matched_resources.len()
         + matched_prompts.len();
     (count > 0).then(|| {
-        json!({
-            "session": session,
-            "tools": matched_tools,
-            "instructions": matched_instructions,
-            "resources": matched_resources,
-            "prompts": matched_prompts,
-        })
+        [
+            ("session", Value::String(session)),
+            ("tools", Value::Array(matched_tools)),
+            ("instructions", Value::Array(matched_instructions)),
+            ("resources", Value::Array(matched_resources)),
+            ("prompts", Value::Array(matched_prompts)),
+        ]
+        .into_iter()
+        .collect()
     })
 }
 
 fn render_grep_human(matches: &[Value]) {
     for m in matches {
         let s = m["session"].as_str().unwrap_or("");
-        for t in m["tools"].as_array().cloned().unwrap_or_default() {
+        for t in m["tools"].as_array().into_iter().flatten() {
             println!(
                 "[{s}] tool: {} - {}",
                 t["name"].as_str().unwrap_or(""),
                 t["description"].as_str().unwrap_or("")
             );
         }
-        for i in m["instructions"].as_array().cloned().unwrap_or_default() {
+        for i in m["instructions"].as_array().into_iter().flatten() {
             if let Some(txt) = i.as_str() {
                 println!("[{s}] instructions: {txt}");
             }
         }
-        for r in m["resources"].as_array().cloned().unwrap_or_default() {
+        for r in m["resources"].as_array().into_iter().flatten() {
             println!("[{s}] resource: {}", r["uri"].as_str().unwrap_or(""));
         }
-        for p in m["prompts"].as_array().cloned().unwrap_or_default() {
+        for p in m["prompts"].as_array().into_iter().flatten() {
             println!("[{s}] prompt: {}", p["name"].as_str().unwrap_or(""));
         }
     }

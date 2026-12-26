@@ -1,6 +1,6 @@
 use crate::error::AppError;
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMode {
@@ -31,7 +31,7 @@ impl OutputConfig {
 
 /// Filter a JSON object or array of objects strictly by a command's declared field whitelist.
 pub fn project_json_fields(
-    value: Value,
+    mut value: Value,
     fields: Option<&[String]>,
     allowed: &[&str],
 ) -> Result<Value, AppError> {
@@ -53,29 +53,16 @@ pub fn project_json_fields(
         ));
     }
 
-    let project_obj = |obj: Map<String, Value>| -> Value {
-        let mut out = Map::new();
-        for f in requested {
-            if let Some(v) = obj.get(f) {
-                out.insert(f.clone(), v.clone());
-            }
+    let project = |item: &mut Value| {
+        if let Value::Object(map) = item {
+            map.retain(|key, _| requested.contains(key));
         }
-        Value::Object(out)
     };
-
-    match value {
-        Value::Object(map) => Ok(project_obj(map)),
-        Value::Array(items) => Ok(Value::Array(
-            items
-                .into_iter()
-                .map(|item| match item {
-                    Value::Object(map) => project_obj(map),
-                    other => other,
-                })
-                .collect(),
-        )),
-        other => Ok(other),
+    match &mut value {
+        Value::Array(items) => items.iter_mut().for_each(project),
+        other => project(other),
     }
+    Ok(value)
 }
 
 /// Format timestamps deterministically in ISO-8601 UTC (required for non-TTY & JSON).
@@ -129,6 +116,22 @@ mod tests {
         assert_eq!(err.exit.as_u8(), 1);
         assert!(err.message.contains("bogus"));
         assert!(err.hint.unwrap().contains("name"));
+    }
+
+    #[test]
+    fn projection_only_filters_top_level_objects_and_keeps_missing_fields_absent() {
+        let data = json!([
+            {"keep": {"nested": [1, 2]}, "drop": true},
+            {"drop": false},
+            [{"drop": true}],
+            null
+        ]);
+        let fields = ["keep".into(), "keep".into()];
+        let out = project_json_fields(data, Some(&fields), &["keep"]).unwrap();
+        assert_eq!(
+            out,
+            json!([{"keep": {"nested": [1, 2]}}, {}, [{"drop": true}], null])
+        );
     }
 
     #[test]
