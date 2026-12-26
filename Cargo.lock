@@ -3075,6 +3075,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "directories",
+ "futures-executor",
  "hex",
  "http",
  "interprocess",

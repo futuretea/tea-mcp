@@ -20,6 +20,37 @@ async fn query(home: &Path, args: &[&str]) -> Value {
 }
 
 #[tokio::test]
+async fn local_queries_do_not_start_the_tokio_worker_pool() {
+    let home = TempDir::new().unwrap();
+    // Tokio rejects zero when it builds the multithreaded runtime.
+    let env = [("TOKIO_WORKER_THREADS", "0")];
+    for args in [
+        &["--version"][..],
+        &["help", "--skill"],
+        &["--json"],
+        &["session", "list", "--json"],
+        &["session", "logs", "demo", "--json"],
+        &["auth", "list", "--json"],
+        &["clean", "--all", "--dry-run", "--json"],
+    ] {
+        let result = run_cli(home.path(), None, args, &env, None).await;
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!result.stdout.is_empty());
+    }
+    let result = run_cli(home.path(), None, &["--unknown", "--json"], &env, None).await;
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stderr).unwrap()["error"]["category"],
+        "usage"
+    );
+}
+
+#[tokio::test]
 async fn tool_get_stops_at_the_first_match_but_propagates_errors_before_it() {
     let srv = spawn_mcp_server(true, None, None).await;
     let home = TempDir::new().unwrap();
