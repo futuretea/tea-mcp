@@ -194,6 +194,7 @@ async fn main() {
         },
         "env": {
             "TEA_MCP_RUN_STDIO_MOCK": "1",
+            "NODE_ENV": "production",
             "STDIO_SECRET": ensure_secret
         }
     })
@@ -227,17 +228,41 @@ async fn main() {
         "-s",
         "ensured-stdio",
         "stdio-echo",
-        "msg:=check-cwd",
+        "msg:=check-cwd-production-1",
         "--json",
     ]);
     assert_eq!(call_cwd.status.code(), Some(0));
-    let call_cwd_body = String::from_utf8_lossy(&call_cwd.stdout);
+    let call_cwd_json: Value =
+        serde_json::from_slice(&call_cwd.stdout).expect("valid JSON tool call output");
+    let call_cwd_text = call_cwd_json["content"][0]["text"]
+        .as_str()
+        .expect("text content block");
+    assert!(
+        call_cwd_text.starts_with("stdio-ok:check-cwd-production-1:has_env=true:cwd="),
+        "short/non-secret env values must not corrupt tool output: {call_cwd_text}"
+    );
+    assert!(
+        !call_cwd_text.contains("[REDACTED]"),
+        "unexpected redaction in clean tool output: {call_cwd_text}"
+    );
+    let reported_cwd = call_cwd_text
+        .split_once(":cwd=")
+        .map(|(_, cwd)| cwd)
+        .expect("cwd suffix");
     let canon_work =
         std::fs::canonicalize(work_dir.path()).unwrap_or_else(|_| work_dir.path().to_path_buf());
+    let canon_reported = std::fs::canonicalize(std::path::Path::new(reported_cwd))
+        .unwrap_or_else(|_| std::path::PathBuf::from(reported_cwd));
+    assert_eq!(
+        canon_reported, canon_work,
+        "stdio child must inherit target.cwd: text={call_cwd_text}"
+    );
+    let ensure_logs = run(&["session", "logs", "ensured-stdio", "--json"]);
+    assert_eq!(ensure_logs.status.code(), Some(0));
+    let ensure_logs_str = String::from_utf8_lossy(&ensure_logs.stdout);
     assert!(
-        call_cwd_body.contains(&work_dir.path().display().to_string())
-            || call_cwd_body.contains(&canon_work.display().to_string()),
-        "stdio child must inherit target.cwd: {call_cwd_body}"
+        !ensure_logs_str.contains(ensure_secret),
+        "ensured stdio env secret leaked in logs: {ensure_logs_str}"
     );
     let sessions_raw = std::fs::read_to_string(home.path().join("sessions.json")).unwrap();
     assert!(

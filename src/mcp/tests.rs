@@ -633,3 +633,49 @@ async fn refreshed_oauth_token_registered_during_connect_is_redacted_on_init_fai
     assert!(err.message.contains("[REDACTED]"));
     srv.abort();
 }
+
+#[test]
+fn push_secret_variants_skips_short_flags_and_non_secret_metadata_keys() {
+    let mut short = Vec::new();
+    for trivial in ["", "1", "0", "true", "false", "info", "debug", "8080"] {
+        push_secret_variants(&mut short, trivial);
+    }
+    assert!(
+        short.is_empty(),
+        "short flags must not register as global redaction literals: {short:?}"
+    );
+
+    let mut bearer_short = Vec::new();
+    push_secret_variants(&mut bearer_short, "Bearer abcd");
+    assert_eq!(bearer_short, vec!["Bearer abcd"]);
+
+    let mut bearer_full = Vec::new();
+    push_secret_variants(&mut bearer_full, "Bearer tok_live_123456");
+    assert_eq!(
+        bearer_full,
+        vec!["Bearer tok_live_123456", "tok_live_123456"]
+    );
+
+    let mut headers = Vec::new();
+    push_header_secret_variants(&mut headers, "Accept", "application/json");
+    push_header_secret_variants(&mut headers, "Content-Type", "application/json");
+    push_header_secret_variants(&mut headers, "User-Agent", "tea-mcp/0.4.1");
+    push_header_secret_variants(&mut headers, "Referer", "https://host/?token=secret-ref-1");
+    push_header_secret_variants(&mut headers, "X-Custom-Secret", "custom-header-val-99");
+    assert_eq!(
+        headers,
+        vec!["https://host/?token=secret-ref-1", "custom-header-val-99"]
+    );
+
+    let mut envs = Vec::new();
+    push_env_secret_variants(&mut envs, "NODE_ENV", "production");
+    push_env_secret_variants(&mut envs, "Path", "C:\\Windows\\System32");
+    push_env_secret_variants(&mut envs, "HOME", "/Users/alice");
+    push_env_secret_variants(&mut envs, "TEA_MCP_RUN_STDIO_MOCK", "1");
+    push_env_secret_variants(&mut envs, "STDIO_SECRET", "example-ensure-mock-value");
+    push_env_secret_variants(&mut envs, "MY_CUSTOM_VAR", "custom-env-secret-42");
+    assert_eq!(
+        envs,
+        vec!["example-ensure-mock-value", "custom-env-secret-42"]
+    );
+}

@@ -76,15 +76,34 @@ where
 }
 
 pub fn register_secret_in_sink(sink: &std::sync::RwLock<Vec<String>>, raw: &str) {
+    let mut variants = Vec::new();
+    push_secret_variants(&mut variants, raw);
+    push_variants_into_sink(sink, variants);
+}
+
+fn push_variants_into_sink(sink: &std::sync::RwLock<Vec<String>>, variants: Vec<String>) {
+    if variants.is_empty() {
+        return;
+    }
     if let Ok(mut guard) = sink.write() {
-        let mut variants = Vec::new();
-        push_secret_variants(&mut variants, raw);
         for v in variants {
             if !guard.contains(&v) {
                 guard.push(v);
             }
         }
     }
+}
+
+fn register_header_secret_in_sink(sink: &std::sync::RwLock<Vec<String>>, name: &str, raw: &str) {
+    let mut variants = Vec::new();
+    push_header_secret_variants(&mut variants, name, raw);
+    push_variants_into_sink(sink, variants);
+}
+
+fn register_env_secret_in_sink(sink: &std::sync::RwLock<Vec<String>>, name: &str, raw: &str) {
+    let mut variants = Vec::new();
+    push_env_secret_variants(&mut variants, name, raw);
+    push_variants_into_sink(sink, variants);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -101,7 +120,7 @@ async fn connect_http_target(
 ) -> Result<RunningService<RoleClient, TeaClientHandler>, AppError> {
     let mut custom_headers = HashMap::new();
     for (k, v) in &headers {
-        register_secret_in_sink(known_secrets, v.expose());
+        register_header_secret_in_sink(known_secrets, k, v.expose());
         let name = HeaderName::from_bytes(k.as_bytes())
             .map_err(|e| AppError::usage(format!("Invalid HTTP header name `{k}`: {e}"), None))?;
         let val = HeaderValue::from_str(v.expose()).map_err(|e| {
@@ -174,8 +193,8 @@ async fn connect_stdio_target(
     known_secrets: &std::sync::RwLock<Vec<String>>,
     notify_tx: &mpsc::Sender<McpNotification>,
 ) -> Result<RunningService<RoleClient, TeaClientHandler>, AppError> {
-    for v in env.values() {
-        register_secret_in_sink(known_secrets, v.expose());
+    for (k, v) in &env {
+        register_env_secret_in_sink(known_secrets, k, v.expose());
     }
     let tx_stderr = notify_tx.clone();
     connect_with_auto_fallback(
@@ -304,19 +323,85 @@ fn should_fallback_to_legacy_init(err: &ClientInitializeError) -> bool {
     }
 }
 
+/// Minimum character count for raw literal substring redaction so short flags
+/// (`"1"`, `"0"`, `"true"`, `"false"`, `"info"`, `"debug"`, `"8080"`) never corrupt
+/// arbitrary paths, numbers, or tool outputs with `[REDACTED]`.
+const MIN_SECRET_LITERAL_LEN: usize = 6;
+
+fn is_non_secret_header_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-charset"
+            | "accept-encoding"
+            | "accept-language"
+            | "cache-control"
+            | "content-language"
+            | "content-type"
+            | "origin"
+            | "pragma"
+            | "user-agent"
+    )
+}
+
+fn is_non_secret_env_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "PATH"
+            | "HOME"
+            | "USERPROFILE"
+            | "USER"
+            | "USERNAME"
+            | "LOGNAME"
+            | "SHELL"
+            | "PWD"
+            | "OLDPWD"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "TERM"
+            | "COLORTERM"
+            | "NO_COLOR"
+            | "FORCE_COLOR"
+            | "LANG"
+            | "LANGUAGE"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "TZ"
+            | "NODE_ENV"
+            | "RUST_LOG"
+            | "RUST_BACKTRACE"
+            | "LOG_LEVEL"
+            | "DEBUG"
+            | "CI"
+    )
+}
+
 pub fn push_secret_variants(out: &mut Vec<String>, raw: &str) {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.chars().count() < MIN_SECRET_LITERAL_LEN {
         return;
     }
     out.push(trimmed.to_string());
     for prefix in ["Bearer ", "bearer ", "Basic ", "basic ", "Token ", "token "] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             let tok = rest.trim();
-            if !tok.is_empty() {
+            if tok.chars().count() >= MIN_SECRET_LITERAL_LEN {
                 out.push(tok.to_string());
             }
         }
+    }
+}
+
+pub fn push_header_secret_variants(out: &mut Vec<String>, name: &str, raw: &str) {
+    if !is_non_secret_header_name(name) {
+        push_secret_variants(out, raw);
+    }
+}
+
+pub fn push_env_secret_variants(out: &mut Vec<String>, name: &str, raw: &str) {
+    if !is_non_secret_env_name(name) {
+        push_secret_variants(out, raw);
     }
 }
 

@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::cli::args::CredentialStoreChoice;
 use crate::error::{AppError, ExitStatus, RedactedSecret, redact_text};
-use crate::mcp::push_secret_variants;
+use crate::mcp::{push_env_secret_variants, push_header_secret_variants, push_secret_variants};
 use crate::storage::sessions::{ResourceSubscriptionRecord, SessionTargetSpec};
 
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
@@ -42,11 +42,11 @@ pub struct BridgeBootstrapFrame {
 impl BridgeBootstrapFrame {
     pub fn collect_secrets(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for v in self.headers.values() {
-            push_secret_variants(&mut out, v.expose());
+        for (k, v) in &self.headers {
+            push_header_secret_variants(&mut out, k, v.expose());
         }
-        for v in self.env.values() {
-            push_secret_variants(&mut out, v.expose());
+        for (k, v) in &self.env {
+            push_env_secret_variants(&mut out, k, v.expose());
         }
         if let Some(tok) = &self.proxy_bearer_token {
             push_secret_variants(&mut out, tok.expose());

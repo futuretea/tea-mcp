@@ -1,7 +1,10 @@
 mod connect;
 pub mod schema;
 
-pub use connect::{connect_rmcp, push_secret_variants, register_secret_in_sink};
+pub use connect::{
+    connect_rmcp, push_env_secret_variants, push_header_secret_variants, push_secret_variants,
+    register_secret_in_sink,
+};
 
 use std::collections::HashMap;
 use std::sync::Arc;
