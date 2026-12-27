@@ -4,12 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   fmt-and-clippy:
@@ -23,7 +29,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
   test-matrix:
     name: Test (${{ matrix.os }})
@@ -36,9 +42,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: ${{ matrix.os == 'windows-latest' && 'clippy' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Clippy (Windows #[cfg(windows)] coverage)
+        if: matrix.os == 'windows-latest'
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Build and run full test suite (headless-safe)
-        run: cargo test
+        run: cargo test --locked
 
   secret-scan:
     name: Secret Scan (gitleaks)
@@ -76,9 +87,9 @@ jobs:
       - name: Verify headless refusal and encrypted-file vault under dbus-run-session
         run: |
           dbus-run-session -- sh -c '
-            cargo test --lib storage
-            cargo test --test e2e_cli s5_headless_missing_keychain_refuses_silent_plaintext_fallback
-            cargo test --test e2e_cli s6_encrypted_file_oauth_login_and_concurrent_refresh
+            cargo test --locked --lib storage
+            cargo test --locked --test e2e_cli s5_headless_missing_keychain_refuses_silent_plaintext_fallback
+            cargo test --locked --test e2e_cli s6_encrypted_file_oauth_login_and_concurrent_refresh
           '
 
   npm-packaging:
@@ -100,7 +111,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --bin tea-mcp
+          cargo build --locked --bin tea-mcp
           mkdir -p dist/ci-artifacts/x86_64-unknown-linux-gnu
           cp target/debug/tea-mcp dist/ci-artifacts/x86_64-unknown-linux-gnu/tea-mcp
           node scripts/stage-npm-packages.mjs \

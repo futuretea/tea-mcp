@@ -11,11 +11,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   validate:
     name: Validate Tag & Version
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       crate_version: ${{ steps.meta.outputs.crate_version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
@@ -76,6 +78,22 @@ jobs:
           echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
           echo "Validated release_tag=$release_tag crate_version=$crate_version is_prerelease=$is_prerelease"
 
+  test:
+    name: Pre-release Test (${{ matrix.os }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run full test suite (headless-safe)
+        run: cargo test --locked
+
   build:
     name: Build (${{ matrix.target }})
     needs: validate
@@ -87,7 +105,7 @@ jobs:
             os: macos-latest
             bin: tea-mcp
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-latest
             bin: tea-mcp
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
@@ -99,6 +117,7 @@ jobs:
             os: windows-latest
             bin: tea-mcp.exe
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -123,17 +142,41 @@ jobs:
           cargo build --release --locked --target "$TARGET"
           bin="target/${TARGET}/release/tea-mcp"
 
-          version_out="$("$bin" --version)"
-          echo "Smoke test --version: $version_out"
-          if [[ "$version_out" != *"tea-mcp ${CRATE_VERSION}"* ]]; then
-            echo "Error: unexpected --version output: $version_out" >&2
-            exit 1
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            expected_arch="${TARGET%%-*}"
+            if [[ "$expected_arch" == "aarch64" ]]; then
+              expected_arch="arm64"
+            fi
+            actual_arch="$(lipo -archs "$bin")"
+            echo "Mach-O arch: $actual_arch (expected: $expected_arch)"
+            if [[ "$actual_arch" != "$expected_arch" ]]; then
+              echo "Error: unexpected Mach-O arch '$actual_arch' for $TARGET" >&2
+              exit 1
+            fi
           fi
 
-          skill_out="$("$bin" help --skill)"
-          if [[ -z "$skill_out" ]]; then
-            echo "Error: 'tea-mcp help --skill' returned empty output" >&2
-            exit 1
+          host_arch="$(uname -m)"
+          run_smoke="true"
+          if [[ "$TARGET" == "x86_64-apple-darwin" && "$host_arch" != "x86_64" ]]; then
+            if ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+              run_smoke="false"
+              echo "Skipping runtime smoke-test for cross-compiled $TARGET (Rosetta 2 unavailable on $host_arch runner)."
+            fi
+          fi
+
+          if [[ "$run_smoke" == "true" ]]; then
+            version_out="$("$bin" --version)"
+            echo "Smoke test --version: $version_out"
+            if [[ "$version_out" != *"tea-mcp ${CRATE_VERSION}"* ]]; then
+              echo "Error: unexpected --version output: $version_out" >&2
+              exit 1
+            fi
+
+            skill_out="$("$bin" help --skill)"
+            if [[ -z "$skill_out" ]]; then
+              echo "Error: 'tea-mcp help --skill' returned empty output" >&2
+              exit 1
+            fi
           fi
 
           stage_dir="tea-mcp-${RELEASE_TAG}-${TARGET}"
@@ -206,6 +249,7 @@ jobs:
     name: Generate SHA256SUMS
     needs: [validate, build]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -239,9 +283,10 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [validate, checksums]
+    needs: [validate, test, checksums]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -280,9 +325,10 @@ jobs:
 
   publish-npm:
     name: Publish npm Packages
-    needs: [validate, build, publish]
-    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.build.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.publish.result == 'success') }}
+    needs: [validate, test, build, publish]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.test.result == 'success' && needs.build.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.publish.result == 'success') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -397,6 +443,7 @@ jobs:
     needs: [validate, publish]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.validate.outputs.is_prerelease != 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions: {}
     steps:
       - name: Dispatch release-published event to futuretea/homebrew-tap
