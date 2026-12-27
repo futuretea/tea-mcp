@@ -49,6 +49,7 @@ pub enum McpTransportTarget {
     Stdio {
         command: String,
         args: Vec<String>,
+        cwd: Option<String>,
         env: HashMap<String, RedactedSecret>,
     },
 }
@@ -72,6 +73,18 @@ pub trait McpUpstream: Send + Sync {
     fn protocol_version(&self) -> String;
     fn is_modern(&self) -> bool;
     fn server_info(&self) -> Value;
+    fn server_capabilities(&self) -> Value {
+        self.server_info()
+            .get("capabilities")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+    fn server_instructions(&self) -> Option<String> {
+        self.server_info()
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    }
     async fn ping(&self) -> Result<u64, AppError>;
     async fn set_log_level(&self, level: &str) -> Result<(), AppError>;
     async fn list_tools(&self) -> Result<Vec<Tool>, AppError>;

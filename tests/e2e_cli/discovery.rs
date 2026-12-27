@@ -318,6 +318,7 @@ async fn grep_keeps_every_session_under_a_low_descriptor_limit() {
                         .to_string_lossy()
                         .into_owned(),
                     args: vec![],
+                    cwd: None,
                 };
                 reg.sessions.insert(alias.name.clone(), alias);
             }

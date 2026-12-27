@@ -136,3 +136,61 @@ pub(super) async fn send_raw_ipc(
     }
     decode_ipc_response(&resp_line)
 }
+
+pub(super) async fn open_event_stream(
+    endpoint: &str,
+    timeout: Duration,
+) -> Result<BufReader<tokio::io::ReadHalf<Stream>>, IpcCallFailure> {
+    let stream = connect_ipc_stream(endpoint, timeout).await?;
+    let req = WireRequest::new(true, super::protocol::IpcMethod::SubscribeEvents);
+    let mut encoded = serde_json::to_string(&req).map_err(|e| {
+        IpcCallFailure::PreSendConnect(AppError::server(
+            format!("Failed to encode event subscribe request: {e}"),
+            None,
+        ))
+    })?;
+    encoded.push('\n');
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    write_half
+        .write_all(encoded.as_bytes())
+        .await
+        .map_err(|e| {
+            IpcCallFailure::PostSend(AppError::network(
+                "ipc_write",
+                format!("IPC event subscribe write failed: {e}"),
+                false,
+                None,
+            ))
+        })?;
+    write_half.flush().await.ok();
+    let mut reader = BufReader::new(read_half);
+    let mut ack_line = String::new();
+    let n = tokio::time::timeout(timeout, reader.read_line(&mut ack_line))
+        .await
+        .map_err(|_| {
+            IpcCallFailure::PostSend(AppError::network(
+                "ipc_timeout",
+                "Timed out waiting for Bridge event stream acknowledgement.",
+                false,
+                None,
+            ))
+        })?
+        .map_err(|e| {
+            IpcCallFailure::PostSend(AppError::network(
+                "ipc_read",
+                format!("Bridge event stream dropped before ack: {e}"),
+                false,
+                None,
+            ))
+        })?;
+    if n == 0 {
+        return Err(IpcCallFailure::PostSend(AppError::network(
+            "ipc_eof",
+            "Bridge closed event stream before ack.",
+            false,
+            None,
+        )));
+    }
+    decode_ipc_response(&ack_line)?;
+    Ok(reader)
+}

@@ -69,8 +69,11 @@ impl ServerHandler for StdioEchoServer {
             .arguments
             .and_then(|m| m.get("msg").and_then(|v| v.as_str()).map(str::to_string))
             .unwrap_or_default();
+        let cwd = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "stdio-ok:{msg}:has_env={}",
+            "stdio-ok:{msg}:has_env={}:cwd={cwd}",
             !secret.is_empty()
         ))])
         .into())
@@ -177,5 +180,78 @@ async fn main() {
 
     let close = run(&["session", "close", "--all", "--yes"]);
     assert_eq!(close.status.code(), Some(0));
+
+    // Verify `session ensure --from-stdin --json` propagates Stdio `cwd` and persists only SHA-256 fingerprint
+    let work_dir = TempDir::new().unwrap();
+    let ensure_secret = "example-ensure-mock-value";
+    let ensure_payload = json!({
+        "name": "ensured-stdio",
+        "target": {
+            "kind": "stdio",
+            "command": self_exe.to_string_lossy(),
+            "args": [],
+            "cwd": work_dir.path().to_string_lossy()
+        },
+        "env": {
+            "TEA_MCP_RUN_STDIO_MOCK": "1",
+            "STDIO_SECRET": ensure_secret
+        }
+    })
+    .to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tea-mcp"))
+        .args(["session", "ensure", "--from-stdin", "--json"])
+        .env("TEA_MCP_HOME", home.path())
+        .env("TEA_MCP_CREDENTIAL_STORE", "encrypted-file")
+        .env("TEA_MCP_STORE_PASSPHRASE", "stdio-test-pass")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn session ensure");
+    {
+        use std::io::Write;
+        let mut sin = child.stdin.take().unwrap();
+        sin.write_all(ensure_payload.as_bytes()).unwrap();
+    }
+    let ensure_out = child.wait_with_output().expect("wait ensure");
+    assert_eq!(
+        ensure_out.status.code(),
+        Some(0),
+        "session ensure stdio failed: {}",
+        String::from_utf8_lossy(&ensure_out.stderr)
+    );
+    let call_cwd = run(&[
+        "tool",
+        "call",
+        "-s",
+        "ensured-stdio",
+        "stdio-echo",
+        "msg:=check-cwd",
+        "--json",
+    ]);
+    assert_eq!(call_cwd.status.code(), Some(0));
+    let call_cwd_body = String::from_utf8_lossy(&call_cwd.stdout);
+    let canon_work =
+        std::fs::canonicalize(work_dir.path()).unwrap_or_else(|_| work_dir.path().to_path_buf());
+    assert!(
+        call_cwd_body.contains(&work_dir.path().display().to_string())
+            || call_cwd_body.contains(&canon_work.display().to_string()),
+        "stdio child must inherit target.cwd: {call_cwd_body}"
+    );
+    let sessions_raw = std::fs::read_to_string(home.path().join("sessions.json")).unwrap();
+    assert!(
+        !sessions_raw.contains(ensure_secret),
+        "sessions.json must never store plaintext env secrets"
+    );
+    let sessions_json: Value = serde_json::from_str(&sessions_raw).unwrap();
+    let fp = sessions_json["sessions"]["ensured-stdio"]["config_fingerprint"]
+        .as_str()
+        .expect("config_fingerprint present");
+    assert_eq!(fp.len(), 64);
+    assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+
+    let close2 = run(&["session", "close", "--all", "--yes"]);
+    assert_eq!(close2.status.code(), Some(0));
     println!("stdio_mock_server E2E test passed");
 }

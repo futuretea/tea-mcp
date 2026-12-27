@@ -1,15 +1,106 @@
 use std::path::Path;
+use std::sync::{Arc, RwLock as StdRwLock};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::broadcast;
 
-use crate::error::AppError;
+use crate::error::{AppError, redact_text};
+use crate::mcp::McpNotification;
+use crate::proxy::redact::redact_json_value;
 use crate::storage::atomic_write_bytes;
 use crate::storage::sessions::ResourceSubscriptionRecord;
 
-use super::protocol::{IpcError, IpcMethod, IpcResponse, WireRequest, extract_resource_bytes};
-use super::state::BridgeState;
+use super::protocol::{
+    BridgeEvent, IpcError, IpcMethod, IpcResponse, WireRequest, extract_resource_bytes,
+};
+use super::state::{BridgeState, snapshot_secrets};
+
+fn redact_ipc_value_with_secrets(
+    secrets_lock: &Arc<StdRwLock<Vec<String>>>,
+    mut val: Value,
+) -> Value {
+    let secrets = snapshot_secrets(secrets_lock);
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    redact_json_value(&mut val, &refs);
+    val
+}
+
+fn redact_ipc_error(secrets_lock: &Arc<StdRwLock<Vec<String>>>, mut err: IpcError) -> IpcError {
+    let secrets = snapshot_secrets(secrets_lock);
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    err.message = redact_text(&err.message, &refs);
+    err.hint = err.hint.map(|h| redact_text(&h, &refs));
+    err
+}
+
+fn notification_to_bridge_event(notif: McpNotification) -> Option<BridgeEvent> {
+    match notif {
+        McpNotification::ToolsListChanged => Some(BridgeEvent::ToolsListChanged),
+        McpNotification::ResourcesListChanged => Some(BridgeEvent::ResourcesListChanged),
+        McpNotification::PromptsListChanged => Some(BridgeEvent::PromptsListChanged),
+        McpNotification::ResourceUpdated { uri } => Some(BridgeEvent::ResourceUpdated { uri }),
+        McpNotification::LogMessage { .. } => None,
+    }
+}
+
+async fn write_json_line(
+    write_half: &mut tokio::io::WriteHalf<interprocess::local_socket::tokio::Stream>,
+    val: &impl Serialize,
+) -> bool {
+    let Ok(mut line) = serde_json::to_string(val) else {
+        return true;
+    };
+    line.push('\n');
+    write_half.write_all(line.as_bytes()).await.is_ok() && write_half.flush().await.is_ok()
+}
+
+async fn stream_bridge_events(
+    mut reader: BufReader<tokio::io::ReadHalf<interprocess::local_socket::tokio::Stream>>,
+    mut write_half: tokio::io::WriteHalf<interprocess::local_socket::tokio::Stream>,
+    mut rx: broadcast::Receiver<McpNotification>,
+    secrets_lock: Arc<StdRwLock<Vec<String>>>,
+) {
+    let ack = IpcResponse {
+        id: String::new(),
+        ok: true,
+        data: Some(json!({ "subscribed": true })),
+        error: None,
+    };
+    if !write_json_line(&mut write_half, &ack).await {
+        return;
+    }
+    let mut peer_probe = String::new();
+    loop {
+        peer_probe.clear();
+        tokio::select! {
+            read_res = reader.read_line(&mut peer_probe) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(notif) => {
+                        let Some(evt) = notification_to_bridge_event(notif) else {
+                            continue;
+                        };
+                        if let Ok(val) = serde_json::to_value(&evt) {
+                            let safe = redact_ipc_value_with_secrets(&secrets_lock, val);
+                            if !write_json_line(&mut write_half, &safe).await {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
 
 pub(crate) async fn handle_ipc_connection(
     stream: interprocess::local_socket::tokio::Stream,
@@ -21,7 +112,23 @@ pub(crate) async fn handle_ipc_connection(
     if reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
         return;
     }
-    let resp = match serde_json::from_str::<WireRequest>(line.trim()) {
+    let parsed = serde_json::from_str::<WireRequest>(line.trim());
+    if let Ok(WireRequest {
+        request:
+            super::protocol::IpcRequest {
+                payload: IpcMethod::SubscribeEvents,
+                ..
+            },
+        ..
+    }) = &parsed
+    {
+        let rx = state.events_tx.subscribe();
+        let secrets_lock = Arc::clone(&state.secrets);
+        drop(state);
+        stream_bridge_events(reader, write_half, rx, secrets_lock).await;
+        return;
+    }
+    let resp = match parsed {
         Ok(WireRequest {
             request: req,
             tool_name,
@@ -29,27 +136,30 @@ pub(crate) async fn handle_ipc_connection(
             Ok(data) => IpcResponse {
                 id: req.id,
                 ok: true,
-                data: Some(data),
+                data: Some(redact_ipc_value_with_secrets(&state.secrets, data)),
                 error: None,
             },
             Err(err) => IpcResponse {
                 id: req.id,
                 ok: false,
                 data: None,
-                error: Some(IpcError::from(&err)),
+                error: Some(redact_ipc_error(&state.secrets, IpcError::from(&err))),
             },
         },
         Err(e) => IpcResponse {
             id: String::new(),
             ok: false,
             data: None,
-            error: Some(IpcError {
-                code: 1,
-                category: "ipc".into(),
-                message: format!("Malformed IPC request: {e}"),
-                retryable: false,
-                hint: None,
-            }),
+            error: Some(redact_ipc_error(
+                &state.secrets,
+                IpcError {
+                    code: 1,
+                    category: "ipc".into(),
+                    message: format!("Malformed IPC request: {e}"),
+                    retryable: false,
+                    hint: None,
+                },
+            )),
         },
     };
     if let Ok(mut out) = serde_json::to_string(&resp) {
@@ -162,6 +272,19 @@ async fn dispatch_ipc(
             "serverInfo": state.upstream.server_info(),
             "proxyBind": state.frame.proxy_bind,
         })),
+        IpcMethod::ServerMetadata => {
+            let caps = state.upstream.server_capabilities();
+            let has_resources = caps.get("resources").is_some_and(|v| !v.is_null());
+            Ok(json!({
+                "session": state.frame.session_name,
+                "protocolVersion": state.upstream.protocol_version(),
+                "serverInfo": state.upstream.server_info(),
+                "capabilities": caps,
+                "instructions": state.upstream.server_instructions(),
+                "hasResources": has_resources,
+            }))
+        }
+        IpcMethod::SubscribeEvents => unreachable!("handled before dispatch_ipc"),
         IpcMethod::Ping => {
             let rtt_ms = state.upstream.ping().await?;
             Ok(json!({

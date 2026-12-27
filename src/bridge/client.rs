@@ -14,7 +14,7 @@ use crate::paths::AppPaths;
 use crate::storage::credentials::{SessionSecretBundle, build_credential_backend, session_slot};
 use crate::storage::sessions::{SessionRecord, SessionStatus, SessionStore, is_bridge_alive};
 
-use super::ipc::{IpcCallFailure, send_raw_ipc};
+use super::ipc::{IpcCallFailure, open_event_stream, send_raw_ipc};
 use super::protocol::{BridgeBootstrapFrame, IpcMethod, WireRequest};
 
 #[derive(Debug, Clone)]
@@ -482,6 +482,7 @@ async fn respawn_bridge(
         proxy_bearer_token,
         subscriptions: rec.subscriptions.clone(),
         credential_store_choice: store_choice.cloned(),
+        config_fingerprint: rec.config_fingerprint.clone(),
     };
     let (new_rec, _pid) = spawn_bridge_detached_with_bin(
         paths,
@@ -491,4 +492,33 @@ async fn respawn_bridge(
     )
     .await?;
     Ok(new_rec)
+}
+
+pub async fn subscribe_session_events(
+    paths: &AppPaths,
+    session_name: &str,
+    timeout: Duration,
+) -> Result<
+    tokio::io::BufReader<tokio::io::ReadHalf<interprocess::local_socket::tokio::Stream>>,
+    AppError,
+> {
+    let store = SessionStore::new(paths.clone());
+    let reg = store.load_sessions()?;
+    let rec = reg.sessions.get(session_name).ok_or_else(|| {
+        AppError::not_found(
+            format!("Session `{session_name}` not found."),
+            Some("List active sessions with `tea-mcp session list`.".into()),
+        )
+    })?;
+    if !is_bridge_alive(Path::new(&rec.bridge_lock_path)) {
+        return Err(AppError::network(
+            "bridge_down",
+            format!("Bridge for session `{session_name}` is not running."),
+            false,
+            None,
+        ));
+    }
+    open_event_stream(&rec.ipc_endpoint, timeout)
+        .await
+        .map_err(|f| f.into_app_error(session_name, true))
 }

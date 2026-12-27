@@ -163,9 +163,11 @@ async fn connect_http_target(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_stdio_target(
     command: String,
     args: Vec<String>,
+    cwd: Option<String>,
     env: HashMap<String, crate::error::RedactedSecret>,
     timeout: Duration,
     profile_hint: Option<&str>,
@@ -181,6 +183,9 @@ async fn connect_stdio_target(
             let mut cmd = Command::new(&command);
             for var in crate::paths::SENSITIVE_TEA_MCP_ENV_VARS {
                 cmd.env_remove(var);
+            }
+            if let Some(dir) = &cwd {
+                cmd.current_dir(dir);
             }
             cmd.args(&args);
             for (k, v) in &env {
@@ -244,10 +249,16 @@ pub async fn connect_rmcp(
             )
             .await?
         }
-        McpTransportTarget::Stdio { command, args, env } => {
+        McpTransportTarget::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        } => {
             connect_stdio_target(
                 command,
                 args,
+                cwd,
                 env,
                 options.timeout,
                 options.profile_hint.as_deref(),

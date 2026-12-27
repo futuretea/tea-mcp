@@ -185,6 +185,7 @@ async fn connect_single_target(
         proxy_bearer_token: proxy_token.cloned(),
         subscriptions: vec![],
         credential_store_choice: Some(ctx.store_choice.clone()),
+        config_fingerprint: None,
     };
 
     let (rec, _, status) =

@@ -22,7 +22,7 @@ const AUTH_FIELDS: &[&str] = &[
 
 pub async fn run(ctx: &CommandContext, action: AuthAction) -> Result<(), AppError> {
     match action {
-        AuthAction::Login(args) => run_login(ctx, args).await,
+        AuthAction::Login(args) => run_login(ctx, *args).await,
         AuthAction::List => run_list(ctx),
         AuthAction::Status { server, profile } => run_status(ctx, server, profile),
         AuthAction::Logout { server, profile } => run_logout(ctx, server, profile),

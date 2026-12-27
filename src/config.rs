@@ -200,10 +200,18 @@ fn parse_stdio_entry(
             }
         }
     }
+    let cwd = match obj.get("cwd").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => Some(expand_env_placeholders(raw)?),
+        _ => None,
+    };
     let stdio_env = parse_secret_string_map(obj, "env")?;
     Ok(LoadedTarget {
         suggested_name: derive_session_name(entry_name),
-        spec: SessionTargetSpec::Stdio { command: cmd, args },
+        spec: SessionTargetSpec::Stdio {
+            command: cmd,
+            args,
+            cwd,
+        },
         headers: BTreeMap::new(),
         stdio_env,
     })

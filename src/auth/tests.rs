@@ -1,9 +1,10 @@
 use super::*;
 use crate::cli::args::EncryptedKeySource;
 use crate::storage::credentials::EncryptedFileBackend;
-use axum::Json;
-use axum::routing::post;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use tempfile::TempDir;
+use tokio::sync::Mutex;
 
 #[tokio::test]
 async fn auth_login_rejects_authorization_code_when_prompt_gate_disallows_interaction() {
@@ -31,6 +32,9 @@ async fn auth_login_rejects_authorization_code_when_prompt_gate_disallows_intera
         token_endpoint: None,
         callback_host: "127.0.0.1".into(),
         callback_port: None,
+        progress_jsonl: false,
+        redirect_url_stdin: false,
+        no_open: false,
     };
     let non_tty = PromptGate {
         stdin_tty: false,
@@ -97,6 +101,9 @@ async fn client_credentials_login_persists_encrypted_token_and_metadata() {
         token_endpoint: Some(token_ep),
         callback_host: "127.0.0.1".into(),
         callback_port: None,
+        progress_jsonl: false,
+        redirect_url_stdin: false,
+        no_open: false,
     };
     let non_tty = PromptGate {
         stdin_tty: false,
@@ -413,6 +420,9 @@ async fn authorization_code_pkce_dcr_callback_persists_encrypted_token_and_loads
         token_endpoint: None,
         callback_host: "127.0.0.1".into(),
         callback_port: None,
+        progress_jsonl: false,
+        redirect_url_stdin: false,
+        no_open: false,
     };
 
     let expected_challenge_open = Arc::clone(&expected_challenge);
@@ -543,6 +553,9 @@ async fn authorization_code_callback_rejects_mismatched_state_and_access_denied(
             token_endpoint: None,
             callback_host: "127.0.0.1".into(),
             callback_port: None,
+            progress_jsonl: false,
+            redirect_url_stdin: false,
+            no_open: false,
         };
 
         let err = run_authorization_code_grant_with_opener(
@@ -725,6 +738,9 @@ async fn client_credentials_private_key_jwt_signs_assertion_and_persists_token()
             token_endpoint: if use_discovery { None } else { Some(token_ep) },
             callback_host: "127.0.0.1".into(),
             callback_port: None,
+            progress_jsonl: false,
+            redirect_url_stdin: false,
+            no_open: false,
         };
         let non_tty = PromptGate {
             stdin_tty: false,
@@ -782,6 +798,9 @@ async fn bind_oauth_callback_listener_enforces_loopback_and_brackets_ipv6() {
         token_endpoint: None,
         callback_host: host.into(),
         callback_port: None,
+        progress_jsonl: false,
+        redirect_url_stdin: false,
+        no_open: false,
     };
 
     for non_loopback in ["0.0.0.0", "192.168.1.5", "evil.example.com"] {
@@ -817,4 +836,47 @@ async fn bind_oauth_callback_listener_enforces_loopback_and_brackets_ipv6() {
         }
         drop(listener);
     }
+}
+
+#[test]
+fn parse_redirect_url_query_extracts_oauth_params_and_rejects_empty_or_malformed() {
+    let ok = parse_redirect_url_query(
+        "http://127.0.0.1:43210/callback?code=abc123&state=csrf99&iss=https%3A%2F%2Fauth.example.com\n",
+    )
+    .expect("valid redirect url");
+    assert_eq!(ok.code.as_deref(), Some("abc123"));
+    assert_eq!(ok.state.as_deref(), Some("csrf99"));
+    assert_eq!(ok.iss.as_deref(), Some("https://auth.example.com"));
+    assert!(ok.error.is_none());
+
+    let err_empty = parse_redirect_url_query("   \n").expect_err("empty cancels");
+    assert_eq!(err_empty.exit.as_u8(), 130);
+
+    let err_bad = parse_redirect_url_query("not-a-url").expect_err("malformed fails auth");
+    assert_eq!(err_bad.exit.as_u8(), 4);
+}
+
+#[test]
+fn mediated_prompt_gate_honors_ci_and_no_prompt() {
+    let piped_normal = PromptGate {
+        stdin_tty: false,
+        stdout_tty: false,
+        no_prompt: false,
+        ci: false,
+    };
+    assert!(!piped_normal.allow_interactive());
+    assert!(piped_normal.allow_mediated_interactive(true));
+    assert!(!piped_normal.allow_mediated_interactive(false));
+
+    let piped_ci = PromptGate {
+        ci: true,
+        ..piped_normal
+    };
+    assert!(!piped_ci.allow_mediated_interactive(true));
+
+    let piped_no_prompt = PromptGate {
+        no_prompt: true,
+        ..piped_normal
+    };
+    assert!(!piped_no_prompt.allow_mediated_interactive(true));
 }

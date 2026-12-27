@@ -19,6 +19,7 @@ pub(crate) struct BridgeState {
     pub(crate) secrets: Arc<StdRwLock<Vec<String>>>,
     pub(crate) log_path: PathBuf,
     pub(crate) shutdown_tx: mpsc::Sender<()>,
+    pub(crate) events_tx: broadcast::Sender<McpNotification>,
 }
 
 pub(crate) fn snapshot_secrets(secrets: &StdRwLock<Vec<String>>) -> Vec<String> {

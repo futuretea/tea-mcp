@@ -144,6 +144,7 @@ fn make_frame(home: &Path, session: &str, instance_id: &str) -> BridgeBootstrapF
         proxy_bearer_token: None,
         subscriptions: vec![],
         credential_store_choice: None,
+        config_fingerprint: None,
     }
 }
 
@@ -425,6 +426,7 @@ async fn bridge_crash_respawn_reloads_session_secrets_via_stdin_and_syncs_subscr
         proxy_bearer_token: None,
         subscriptions: vec![],
         credential_store_choice: Some(store_choice.clone()),
+        config_fingerprint: None,
     };
 
     let (first_rec, first_pid) =

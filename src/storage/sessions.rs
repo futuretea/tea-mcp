@@ -21,8 +21,15 @@ pub enum SessionStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum SessionTargetSpec {
-    Http { url: String },
-    Stdio { command: String, args: Vec<String> },
+    Http {
+        url: String,
+    },
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +58,8 @@ pub struct SessionRecord {
     pub bridge_lock_path: String,
     pub protocol_version: Option<String>,
     pub status: SessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_fingerprint: Option<String>,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
 }
@@ -228,6 +237,7 @@ mod tests {
             bridge_lock_path: format!("/tmp/{name}.lock"),
             protocol_version: Some("2026-07-28".into()),
             status: SessionStatus::Live,
+            config_fingerprint: None,
             created_at: now,
             last_seen_at: now,
         }

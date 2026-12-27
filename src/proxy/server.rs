@@ -21,7 +21,6 @@ use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, broadcast, oneshot};
@@ -29,6 +28,8 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 use crate::cli::args::{format_host_port, parse_proxy_bind};
 use crate::error::{AppError, RedactedSecret, redact_text};
 use crate::mcp::{McpNotification, McpUpstream, register_secret_in_sink};
+
+use super::redact::redact_json_value;
 
 pub struct ProxyConfig {
     pub bind: String,
@@ -82,30 +83,6 @@ impl ProxyServerHandler {
         redact_json_value(&mut val, &refs);
         serde_json::from_value(val)
             .map_err(|_| McpError::internal_error("Failed to redact upstream payload safely", None))
-    }
-}
-
-fn redact_json_value(val: &mut Value, secrets: &[&str]) {
-    match val {
-        Value::String(s) => {
-            *s = redact_text(s, secrets);
-        }
-        Value::Array(arr) => {
-            for elem in arr {
-                redact_json_value(elem, secrets);
-            }
-        }
-        Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                // Preserve MCP protocol enum discriminators (e.g., "type": "text", "role": "user")
-                // so a colliding header/env value cannot break deserialization.
-                if matches!(k.as_str(), "type" | "role") && v.is_string() {
-                    continue;
-                }
-                redact_json_value(v, secrets);
-            }
-        }
-        _ => {}
     }
 }
 

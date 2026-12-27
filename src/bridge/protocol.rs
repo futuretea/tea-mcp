@@ -35,6 +35,8 @@ pub struct BridgeBootstrapFrame {
     #[serde(default)]
     pub subscriptions: Vec<ResourceSubscriptionRecord>,
     pub credential_store_choice: Option<CredentialStoreChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_fingerprint: Option<String>,
 }
 
 impl BridgeBootstrapFrame {
@@ -61,6 +63,8 @@ impl BridgeBootstrapFrame {
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum IpcMethod {
     Status,
+    ServerMetadata,
+    SubscribeEvents,
     Ping,
     SetLogLevel {
         level: String,
@@ -196,6 +200,15 @@ pub struct BridgeLogEntry {
     pub timestamp: String,
     pub level: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum BridgeEvent {
+    ToolsListChanged,
+    ResourcesListChanged,
+    PromptsListChanged,
+    ResourceUpdated { uri: String },
 }
 
 pub fn append_redacted_log(log_path: &Path, level: &str, message: &str, secrets: &[String]) {

@@ -4,7 +4,9 @@ pub mod misc;
 pub mod prompt;
 pub mod resource;
 pub mod session;
+mod session_attach;
 mod session_connect;
+mod session_ensure;
 pub mod session_logs;
 pub mod tool;
 

@@ -428,6 +428,7 @@ async fn bridge_manages_proxy_lifecycle_and_stops_on_shutdown() {
         proxy_bearer_token: Some(RedactedSecret::new(local_token)),
         subscriptions: vec![],
         credential_store_choice: None,
+        config_fingerprint: None,
     };
     let (_ntx, nrx) = mpsc::channel(8);
     let (rtx, rrx) = oneshot::channel();
@@ -623,6 +624,7 @@ async fn bridge_proxy_bind_failure_does_not_persist_live_session_and_cleans_sock
         proxy_bearer_token: None,
         subscriptions: vec![],
         credential_store_choice: None,
+        config_fingerprint: None,
     };
     let (_ntx, nrx) = mpsc::channel(8);
     let err = run_bridge_with_upstream(frame, upstream, nrx, Duration::from_secs(30), None)

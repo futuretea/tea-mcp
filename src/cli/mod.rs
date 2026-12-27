@@ -147,6 +147,10 @@ pub enum Command {
 pub enum SessionAction {
     /// Connect to an MCP server and start a persistent background bridge
     Connect(SessionConnectArgs),
+    /// Idempotently ensure a persistent background bridge matches a stdin JSON config
+    Ensure(SessionEnsureArgs),
+    /// Attach to a live session bridge as a standard MCP stdio JSON-RPC server
+    Attach(SessionAttachArgs),
     /// List all sessions and their health status
     #[command(alias = "ls")]
     List,
@@ -196,6 +200,20 @@ pub struct SessionConnectArgs {
 }
 
 #[derive(Debug, clap::Args)]
+#[command(after_help = "JSON FIELDS\n  name, status, protocolVersion, profile, metadata")]
+pub struct SessionEnsureArgs {
+    #[arg(long = "from-stdin")]
+    pub from_stdin: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SessionAttachArgs {
+    pub name: Option<String>,
+    #[arg(long = "stdio")]
+    pub stdio: bool,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct SessionLogsArgs {
     pub name: Option<String>,
     #[arg(short = 'n', long = "lines", default_value_t = 50)]
@@ -209,7 +227,7 @@ pub struct SessionLogsArgs {
 #[derive(Debug, Subcommand)]
 pub enum AuthAction {
     /// Authenticate with an MCP server via OAuth 2.1
-    Login(AuthLoginArgs),
+    Login(Box<AuthLoginArgs>),
     /// List saved authentication profiles
     #[command(alias = "ls")]
     List,
@@ -265,6 +283,12 @@ pub struct AuthLoginArgs {
     pub callback_host: String,
     #[arg(long = "callback-port")]
     pub callback_port: Option<u16>,
+    #[arg(long = "progress-jsonl")]
+    pub progress_jsonl: bool,
+    #[arg(long = "redirect-url-stdin")]
+    pub redirect_url_stdin: bool,
+    #[arg(long = "no-open")]
+    pub no_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]

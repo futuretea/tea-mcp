@@ -5,6 +5,8 @@ description: "Operate Model Context Protocol (MCP) servers via the tea-mcp CLI: 
 
 # tea-mcp
 
+> **Inside Tea**: Configured MCP servers in `<TEA_HOME>/mcp.json` or `.pi/mcp.json` are already available natively inside Tea sessions via `codemode`, `tool_search`, or `direct` `mcp__*` tools—backed by the **same** persistent `tea-mcp` bridges and OS Keychain credentials. Manage servers with `tea mcp add/remove/list/login/logout` or `/mcp`. Load this skill (via `/skill:tea-mcp`) when invoking `tea-mcp` directly from the shell for ad-hoc URLs, bridge debugging (`session logs`/`ping`/`restart`), resource subscriptions, or `--proxy` sandboxes.
+
 Use `tea-mcp` to interact with remote Streamable HTTP or local `stdio` MCP servers deterministically from the shell without dumping full tool catalogs into context.
 
 ## Core Rules

@@ -1,26 +1,25 @@
+mod callback;
 pub mod store;
 
+#[cfg(test)]
+use crate::auth::callback::parse_redirect_url_query;
+use crate::auth::callback::{await_oauth_callback, bind_oauth_callback_listener};
 use crate::auth::store::ProfileCredentialStore;
-use crate::cli::args::{CredentialStoreChoice, PromptGate, format_host_port, strip_host_brackets};
+use crate::cli::args::{CredentialStoreChoice, PromptGate};
 use crate::cli::{AuthGrant, AuthLoginArgs};
 use crate::config::normalize_server_url;
 use crate::error::{AppError, RedactedSecret, redact_text};
 use crate::paths::AppPaths;
 use crate::storage::credentials::CredentialBackend;
 use crate::storage::sessions::{AuthProfileMeta, SessionStore};
-use axum::Router;
-use axum::extract::{Query, State};
-use axum::response::Html;
-use axum::routing::get;
+pub use callback::is_loopback_host;
 use chrono::{Duration, Utc};
 use rmcp::transport::auth::{
     AuthorizationManager, AuthorizationMetadata, AuthorizationRequest, AuthorizationSession,
     ClientCredentialsConfig, CredentialStore, JwtSigningAlgorithm, StoredCredentials,
 };
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, oneshot};
 use url::Url;
 
 /// Canonical profile key binding a profile strictly to `(origin + path, profile_name)`.
@@ -53,17 +52,6 @@ fn extract_expires_at(
     let val = serde_json::to_value(token).ok()?;
     let secs = val.get("expires_in").and_then(|v| v.as_i64())?;
     Some(Utc::now() + Duration::seconds(secs))
-}
-
-pub fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    trimmed
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
 }
 
 pub fn validate_authorization_url(raw: &str, allow_loopback_http: bool) -> Result<Url, AppError> {
@@ -113,29 +101,6 @@ async fn new_auth_manager(
             .map_err(|e| AppError::auth(format!("Failed to configure HTTP client: {e}"), None))?;
     }
     Ok(mgr)
-}
-
-#[derive(Debug, Deserialize)]
-struct CallbackQuery {
-    code: Option<String>,
-    state: Option<String>,
-    iss: Option<String>,
-    error: Option<String>,
-    error_description: Option<String>,
-}
-
-type CallbackSender = Arc<Mutex<Option<oneshot::Sender<CallbackQuery>>>>;
-
-async fn oauth_callback_handler(
-    Query(q): Query<CallbackQuery>,
-    State(tx): State<CallbackSender>,
-) -> Html<&'static str> {
-    if let Some(sender) = tx.lock().await.take() {
-        let _ = sender.send(q);
-    }
-    Html(
-        "<html><body><h2>tea-mcp authentication received.</h2><p>You may close this tab.</p></body></html>",
-    )
 }
 
 fn redact_with_client_secret(raw: String, client_secret: Option<&RedactedSecret>) -> String {
@@ -257,63 +222,6 @@ async fn run_client_credentials_grant(
     Ok((None, exp, "client-credentials".to_string()))
 }
 
-async fn bind_oauth_callback_listener(
-    args: &AuthLoginArgs,
-) -> Result<(tokio::net::TcpListener, String), AppError> {
-    if !is_loopback_host(&args.callback_host) {
-        return Err(AppError::usage(
-            format!(
-                "`--callback-host {}` must be a loopback address (127.0.0.1, ::1, or localhost).",
-                args.callback_host
-            ),
-            Some("Use `--callback-host 127.0.0.1` (default) per RFC 8252 §7.3.".into()),
-        ));
-    }
-    let bind_host = strip_host_brackets(&args.callback_host);
-    let port = args.callback_port.unwrap_or(0);
-    let listener = tokio::net::TcpListener::bind((bind_host, port))
-        .await
-        .map_err(|e| {
-            AppError::network(
-                "callback_bind",
-                format!("Failed to bind OAuth callback listener: {e}"),
-                false,
-                Some("Try a different `--callback-port`.".into()),
-            )
-        })?;
-    let bound_port = listener
-        .local_addr()
-        .map_err(|e| AppError::server(format!("local_addr failed: {e}"), None))?
-        .port();
-    let redirect_uri = format!(
-        "http://{}/callback",
-        format_host_port(bind_host, bound_port)
-    );
-    Ok((listener, redirect_uri))
-}
-
-async fn await_oauth_callback(
-    listener: tokio::net::TcpListener,
-) -> Result<CallbackQuery, AppError> {
-    let (tx, rx) = oneshot::channel();
-    let state: CallbackSender = Arc::new(Mutex::new(Some(tx)));
-    let router = Router::new()
-        .route("/callback", get(oauth_callback_handler))
-        .with_state(state);
-    let server_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    let cb = tokio::select! {
-        res = rx => res.map_err(|_| AppError::cancelled("OAuth callback channel closed."))?,
-        _ = tokio::signal::ctrl_c() => {
-            server_handle.abort();
-            return Err(AppError::cancelled("OAuth login cancelled by user."));
-        }
-    };
-    server_handle.abort();
-    Ok(cb)
-}
-
 async fn run_authorization_code_grant(
     args: &AuthLoginArgs,
     server_url: &str,
@@ -396,10 +304,21 @@ where
         .and_then(|u| u.host_str().map(is_loopback_host))
         .unwrap_or(false);
     validate_authorization_url(&auth_url, allow_loopback_http)?;
-    eprintln!("Open the following URL to authorize tea-mcp:\n  {auth_url}");
-    open_browser(&auth_url);
+    if args.progress_jsonl {
+        let evt = serde_json::json!({
+            "event": "authorization_url",
+            "url": auth_url,
+            "redirectUri": redirect_uri,
+        });
+        eprintln!("{evt}");
+    } else {
+        eprintln!("Open the following URL to authorize tea-mcp:\n  {auth_url}");
+    }
+    if !args.no_open {
+        open_browser(&auth_url);
+    }
 
-    let cb = await_oauth_callback(listener).await?;
+    let cb = await_oauth_callback(listener, args.redirect_url_stdin).await?;
     if let Some(err_code) = cb.error {
         let desc = cb.error_description.unwrap_or_default();
         return Err(AppError::auth(
@@ -451,7 +370,9 @@ pub async fn run_auth_login(
     client_secret: Option<RedactedSecret>,
     insecure: bool,
 ) -> Result<AuthProfileMeta, AppError> {
-    if args.grant == AuthGrant::AuthorizationCode && !prompt_gate.allow_interactive() {
+    if args.grant == AuthGrant::AuthorizationCode
+        && !prompt_gate.allow_mediated_interactive(args.progress_jsonl && args.redirect_url_stdin)
+    {
         return Err(AppError::usage(
             "`auth login --grant authorization-code` requires an interactive TTY for browser authorization.",
             Some("In non-interactive / CI environments, use `--grant client-credentials --client-id <id> --client-secret-stdin` (or `--client-key <pem>`).".into()),

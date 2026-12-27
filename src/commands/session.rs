@@ -30,6 +30,8 @@ const LIST_FIELDS: &[&str] = &[
 pub async fn run(ctx: &CommandContext, action: SessionAction) -> Result<(), AppError> {
     match action {
         SessionAction::Connect(args) => super::session_connect::run_connect(ctx, args).await,
+        SessionAction::Ensure(args) => super::session_ensure::run_ensure(ctx, args).await,
+        SessionAction::Attach(args) => super::session_attach::run_attach(ctx, args).await,
         SessionAction::List => run_list(ctx),
         SessionAction::Show { name } => run_show(ctx, name).await,
         SessionAction::Ping { name } => run_ping(ctx, name).await,
@@ -355,7 +357,7 @@ pub fn format_proxy_url(bind: &str) -> String {
 pub fn format_target(spec: &SessionTargetSpec) -> (&'static str, String) {
     match spec {
         SessionTargetSpec::Http { url } => ("http", url.clone()),
-        SessionTargetSpec::Stdio { command, args } => {
+        SessionTargetSpec::Stdio { command, args, .. } => {
             if args.is_empty() {
                 ("stdio", command.clone())
             } else {

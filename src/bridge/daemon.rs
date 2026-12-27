@@ -61,9 +61,10 @@ pub async fn run_bridge_from_stdin(session_name: &str, state_dir: PathBuf) -> Re
             url: url.clone(),
             headers: frame.headers.clone(),
         },
-        SessionTargetSpec::Stdio { command, args } => McpTransportTarget::Stdio {
+        SessionTargetSpec::Stdio { command, args, cwd } => McpTransportTarget::Stdio {
             command: command.clone(),
             args: args.clone(),
+            cwd: cwd.clone(),
             env: frame.env.clone(),
         },
     };
@@ -308,6 +309,7 @@ fn persist_live_session(
         bridge_lock_path: lock_path.to_string_lossy().into_owned(),
         protocol_version: Some(upstream.protocol_version()),
         status: SessionStatus::Live,
+        config_fingerprint: frame.config_fingerprint.clone(),
         created_at: now,
         last_seen_at: now,
     };
@@ -510,21 +512,20 @@ pub async fn run_bridge_with_upstream_and_secrets(
     );
 
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(4);
-    let subscriptions = Arc::new(RwLock::new(frame.subscriptions.clone()));
     let state = BridgeState {
+        subscriptions: Arc::new(RwLock::new(frame.subscriptions.clone())),
         frame: Arc::new(frame),
         upstream: Arc::clone(&upstream),
         store,
-        subscriptions,
         secrets,
         log_path,
         shutdown_tx,
+        events_tx: proxy_notif_tx.clone(),
     };
     let notif_task = spawn_notification_loop(notify_rx, state.clone(), proxy_notif_tx);
     if let Some(tx) = ready_tx {
         let _ = tx.send(());
     }
-
     let should_close_upstream =
         run_bridge_event_loop(listener, state, shutdown_rx, keepalive_interval).await;
     shutdown_bridge_resources(

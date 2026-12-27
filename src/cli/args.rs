@@ -75,6 +75,29 @@ impl PromptGate {
     pub fn allow_interactive(&self) -> bool {
         self.stdin_tty && self.stdout_tty && !self.no_prompt && !self.ci
     }
+
+    pub fn allow_mediated_interactive(&self, mediated: bool) -> bool {
+        self.allow_interactive() || (mediated && !self.no_prompt && !self.ci)
+    }
+}
+
+fn validate_auth_login_flags(args: &crate::cli::AuthLoginArgs) -> Result<(), AppError> {
+    if args.client_secret_stdin && args.client_key.is_some() {
+        return Err(AppError::usage(
+            "`--client-secret-stdin` and `--client-key` are mutually exclusive.",
+            Some(
+                "Choose either client_secret (`--client-secret-stdin`) or private_key_jwt (`--client-key`)."
+                    .into(),
+            ),
+        ));
+    }
+    if args.client_secret_stdin && args.redirect_url_stdin {
+        return Err(AppError::usage(
+            "`--client-secret-stdin` and `--redirect-url-stdin` cannot both read from stdin.",
+            Some("Pass the client secret via `TEA_MCP_CLIENT_SECRET` when using `--redirect-url-stdin`.".into()),
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_global_flags(cli: &Cli) -> Result<(), AppError> {
@@ -99,17 +122,7 @@ pub fn validate_global_flags(cli: &Cli) -> Result<(), AppError> {
             }
             Command::Auth {
                 action: AuthAction::Login(args),
-            } => {
-                if args.client_secret_stdin && args.client_key.is_some() {
-                    return Err(AppError::usage(
-                        "`--client-secret-stdin` and `--client-key` are mutually exclusive.",
-                        Some(
-                            "Choose either client_secret (`--client-secret-stdin`) or private_key_jwt (`--client-key`)."
-                                .into(),
-                        ),
-                    ));
-                }
-            }
+            } => validate_auth_login_flags(args)?,
             Command::Resource {
                 action: ResourceAction::Read { output, raw, .. },
             } if cli.json && (output.is_some() || *raw) => {
