@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::auth::canonical_profile_key;
+use crate::auth::resolve_profile_target;
 use crate::bridge::client::{send_session_request, spawn_bridge_with_status};
 use crate::bridge::protocol::{BridgeBootstrapFrame, IpcMethod};
 use crate::cli::SessionConnectArgs;
@@ -14,6 +14,7 @@ use crate::storage::credentials::{
 };
 use crate::storage::sessions::{ProfilesRegistry, SessionRecord, SessionStore, SessionTargetSpec};
 
+use super::registry::{parse_registry_ref, resolve_registry_connect_target};
 use super::session::{format_proxy_url, format_target};
 use super::{CommandContext, read_secret_from_stdin};
 
@@ -120,6 +121,7 @@ fn resolve_target_profile(
     args: &SessionConnectArgs,
     target: &LoadedTarget,
     profiles: &ProfilesRegistry,
+    inherited_profile: Option<&str>,
 ) -> (Option<String>, Option<String>) {
     if args.no_profile {
         return (None, None);
@@ -127,17 +129,29 @@ fn resolve_target_profile(
     let SessionTargetSpec::Http { url } = &target.spec else {
         return (None, None);
     };
+    let has_auth_header = target
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"));
     if let Some(p) = &args.profile {
-        (Some(p.clone()), Some(url.clone()))
-    } else if let Ok(key) = canonical_profile_key(url, "default")
-        && profiles.profiles.contains_key(&key)
+        return (Some(p.clone()), Some(url.clone()));
+    }
+    if has_auth_header {
+        return (None, None);
+    }
+    let candidate = inherited_profile.unwrap_or("default");
+    if resolve_profile_target(url, candidate, profiles)
+        .ok()
+        .flatten()
+        .is_some()
     {
-        (Some("default".to_string()), Some(url.clone()))
+        (Some(candidate.to_string()), Some(url.clone()))
     } else {
         (None, None)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_single_target(
     ctx: &CommandContext,
     args: &SessionConnectArgs,
@@ -145,13 +159,16 @@ async fn connect_single_target(
     profiles: &ProfilesRegistry,
     normalized_proxy: Option<&str>,
     proxy_token: Option<&RedactedSecret>,
+    effective_insecure: bool,
+    inherited_profile: Option<&str>,
     cred_backend: &mut Option<Box<dyn CredentialBackend>>,
 ) -> Result<Value, AppError> {
     let session_name = args
         .name
         .clone()
         .unwrap_or_else(|| target.suggested_name.clone());
-    let (resolved_profile, profile_server_url) = resolve_target_profile(args, &target, profiles);
+    let (resolved_profile, profile_server_url) =
+        resolve_target_profile(args, &target, profiles, inherited_profile);
 
     let secret_bundle = SessionSecretBundle {
         headers: target.headers.clone(),
@@ -179,7 +196,7 @@ async fn connect_single_target(
         env: env_map,
         profile: resolved_profile,
         profile_server_url,
-        insecure: ctx.insecure,
+        insecure: effective_insecure,
         timeout_secs: ctx.timeout.as_secs().max(5),
         proxy_bind: normalized_proxy.map(str::to_string),
         proxy_bearer_token: proxy_token.cloned(),
@@ -246,18 +263,53 @@ async fn collect_connected_summary(
     summary
 }
 
-pub(super) async fn run_connect(
+async fn resolve_connect_targets(
     ctx: &CommandContext,
-    args: SessionConnectArgs,
-) -> Result<(), AppError> {
-    if ctx.insecure {
-        eprintln!(
-            "WARNING: TLS certificate verification is disabled (`--insecure`). Do not use in production."
-        );
+    args: &SessionConnectArgs,
+    cli_headers: Vec<(String, RedactedSecret)>,
+    normalized_proxy: Option<&str>,
+) -> Result<(Vec<LoadedTarget>, bool, Option<String>), AppError> {
+    if let Some(raw_registry) = &args.registry {
+        let server_name = args.target.as_deref().unwrap_or("").trim();
+        let resolved = resolve_registry_connect_target(
+            ctx,
+            raw_registry,
+            server_name,
+            false,
+            args.profile.as_deref(),
+            args.no_profile,
+            &cli_headers,
+        )
+        .await?;
+        return Ok((
+            vec![resolved.target],
+            resolved.effective_insecure,
+            resolved.inherited_profile,
+        ));
     }
-    let cli_headers = parse_cli_headers(&args.headers)?;
-    let (normalized_proxy, proxy_token) = resolve_proxy_options(&args)?;
-
+    if let Some((alias, server_name)) = args.target.as_deref().and_then(parse_registry_ref) {
+        if args.stdio || args.trust_cwd_config {
+            return Err(AppError::usage(
+                "`registry:<alias>/<server>` targets cannot be combined with `--stdio` or `--trust-cwd-config`.",
+                None,
+            ));
+        }
+        let resolved = resolve_registry_connect_target(
+            ctx,
+            alias,
+            server_name,
+            true,
+            args.profile.as_deref(),
+            args.no_profile,
+            &cli_headers,
+        )
+        .await?;
+        return Ok((
+            vec![resolved.target],
+            resolved.effective_insecure,
+            resolved.inherited_profile,
+        ));
+    }
     let cwd = std::env::current_dir()
         .map_err(|e| AppError::server(format!("Failed to read cwd: {e}"), None))?;
     let loaded = load_connect_targets(
@@ -270,18 +322,29 @@ pub(super) async fn run_connect(
         },
     )?;
     ctx.emit_notices(&loaded.warnings);
-    validate_loaded_targets(
-        &loaded.targets,
-        &loaded.warnings,
-        &args,
-        normalized_proxy.as_deref(),
-    )?;
+    validate_loaded_targets(&loaded.targets, &loaded.warnings, args, normalized_proxy)?;
+    Ok((loaded.targets, ctx.insecure, None))
+}
+
+pub(super) async fn run_connect(
+    ctx: &CommandContext,
+    args: SessionConnectArgs,
+) -> Result<(), AppError> {
+    if ctx.insecure {
+        eprintln!(
+            "WARNING: TLS certificate verification is disabled (`--insecure`). Do not use in production."
+        );
+    }
+    let cli_headers = parse_cli_headers(&args.headers)?;
+    let (normalized_proxy, proxy_token) = resolve_proxy_options(&args)?;
+    let (targets, effective_insecure, inherited_profile) =
+        resolve_connect_targets(ctx, &args, cli_headers, normalized_proxy.as_deref()).await?;
 
     let store = SessionStore::new(ctx.paths.clone());
     let profiles = store.load_profiles()?;
     let mut cred_backend: Option<Box<dyn CredentialBackend>> = None;
     let mut results = Vec::new();
-    for target in loaded.targets {
+    for target in targets {
         results.push(
             connect_single_target(
                 ctx,
@@ -290,6 +353,8 @@ pub(super) async fn run_connect(
                 &profiles,
                 normalized_proxy.as_deref(),
                 proxy_token.as_ref(),
+                effective_insecure,
+                inherited_profile.as_deref(),
                 &mut cred_backend,
             )
             .await?,
@@ -330,6 +395,7 @@ mod tests {
             no_profile: false,
             stdio: false,
             trust_cwd_config: false,
+            registry: None,
             proxy: Some("[::1]:8787".into()),
             proxy_bearer_token_stdin: false,
         };

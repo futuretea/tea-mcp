@@ -17,19 +17,28 @@ Use `tea-mcp` to interact with remote Streamable HTTP or local `stdio` MCP serve
    - GitHub Releases: download the platform archive and verify `SHA256SUMS.txt` from `https://github.com/futuretea/tea-mcp/releases`
    - Cargo: `cargo install --git https://github.com/futuretea/tea-mcp`
    Use `tea-mcp <cmd> --help` or `tea-mcp help --skill` for exact CLI syntax.
-2. **Discover progressively with pure structured output**: **SHOULD** follow `tea-mcp --json` → `grep --json --fields session,tools` → `tool get --json --fields name,inputSchema` → `tool call --json`. Avoid `tool list --full` on large servers when `grep` narrows the target first. **MUST** pass `--json` when consuming output programmatically: stdout is pure JSON while warnings, notices, and structured errors go exclusively to stderr. Never parse human-formatted output or truncate JSON with `head -c`; when `tool call --json` returns `structuredContent`, prefer it without duplicating `content` as a second source of truth.
+2. **Discover progressively with pure structured output**: **SHOULD** follow `tea-mcp --json` → (if no matching session, `tea-mcp registry search "<query>" --json` → `session connect`) → `grep --json --fields session,tools` → `tool get --json --fields name,inputSchema` → `tool call --json`. Avoid `tool list --full` on large servers when `grep` narrows the target first, and never bulk-connect an entire registry upfront. **MUST** pass `--json` when consuming output programmatically: stdout is pure JSON while warnings, notices, and structured errors go exclusively to stderr. Never parse human-formatted output or truncate JSON with `head -c`; when `tool call --json` returns `structuredContent`, prefer it without duplicating `content` as a second source of truth.
 3. **Never blindly retry `tool call` on exit `3`; confirm mutating calls**: `tool call` intentionally disables auto-replay (`idempotent = false`). On exit code `3` (disconnect or timeout), **MUST NOT** re-run the call immediately—inspect `tea-mcp session logs <session>` and verify remote side effects first. Idempotent read commands (`list`, `get`, `read`, `grep`, `ping`) auto-respawn crashed bridges safely. Before calling any tool that creates, modifies, deletes, or deploys remote state, **MUST** inspect its schema, confirm arguments, and obtain user approval; after calling, check `isError` (when `isError: true`, `tool call --json` still prints JSON to stdout and exits `2`).
 4. **Target sessions explicitly**: Pass `-s <session>` (or set `TEA_MCP_SESSION`) on session-scoped commands whenever more than one session is active. Omitting `-s` auto-selects only when exactly one active session exists (exits `5` if none exist, `1` if multiple exist); `grep` omits `-s` to search all active sessions.
-5. **Keep secrets off argv and expect fail-closed storage**: Never echo tokens, client secrets, `Authorization` headers, or raw OAuth responses in logs or final replies. Pass secrets via stdin or env (`--client-secret-stdin`, `--proxy-bearer-token-stdin`, `TEA_MCP_CLIENT_SECRET`, `TEA_MCP_PROXY_BEARER_TOKEN`, `TEA_MCP_STORE_PASSPHRASE`, `TEA_MCP_STORE_KEY_FILE`). On headless hosts without an OS Keychain, `tea-mcp` exits `4` instead of writing plaintext—opt in explicitly with `TEA_MCP_CREDENTIAL_STORE=encrypted-file`. OAuth profiles are isolated by `origin+path#profile`, and distinct accounts **SHOULD** use explicit `--profile` names.
+5. **Keep secrets off argv and expect fail-closed storage**: Never echo tokens, client secrets, `Authorization` headers, or raw OAuth responses in logs or final replies. Pass secrets via stdin or env (`--token-stdin`, `--client-secret-stdin`, `--proxy-bearer-token-stdin`, `TEA_MCP_BEARER_TOKEN`, `TEA_MCP_CLIENT_SECRET`, `TEA_MCP_PROXY_BEARER_TOKEN`, `TEA_MCP_STORE_PASSPHRASE`, `TEA_MCP_STORE_KEY_FILE`). On headless hosts without an OS Keychain, `tea-mcp` exits `4` instead of writing plaintext—opt in explicitly with `TEA_MCP_CREDENTIAL_STORE=encrypted-file`. OAuth profiles are isolated by `origin+path#profile`; bearer API keys stored at an origin root (`https://obot.example.com`) are reused only for same-origin subpaths and never sent cross-origin. Distinct accounts **SHOULD** use explicit `--profile` names.
 6. **Respect trust, exposure, and cleanup gates**: Auto-discovered CWD configs (e.g., `./.mcp.json`) block `${VAR}` expansion and `-H` headers unless `--trust-cwd-config` or an explicit config path is given; bulk imports skip `stdio` unless `--stdio` is passed. Before starting `--proxy`, check port occupancy and pick a free port rather than killing existing listeners; non-loopback binds require user confirmation and a bearer token (otherwise exit `4`). **MUST NOT** close a user's long-lived sessions automatically—only clean up temporary sessions created for the current task. Preview destructive cleanups (`clean --sessions/--auth/--logs/--all`) with `--dry-run` and get user confirmation before passing `--yes`; before `session close --all --yes`, inspect scope with `session list --json` and get approval.
 
 ## Workflows
 
-### 1. Progressive Tool Discovery & Call
+### 1. Progressive Discovery (Registry + Live Sessions) & Tool Call
 
 ```bash
-# Inspect active sessions and auth profiles
+# Inspect active sessions, auth profiles, and configured registries
 tea-mcp --json
+
+# Optional: dynamically discover servers from an MCP Registry (e.g. Obot) before connecting
+tea-mcp registry add obot https://obot.example.com --json
+tea-mcp registry search "github" --json
+tea-mcp registry show registry:obot/com.example.obot/vmcp1abc --json
+tea-mcp session connect registry:obot/com.example.obot/vmcp1abc --json
+
+# Or query a registry URL directly without saving it
+tea-mcp registry search "github" --registry https://obot.example.com --json
 
 # Search matching tools/resources/prompts across all live sessions
 tea-mcp grep "search" --json --fields session,tools
@@ -101,6 +110,10 @@ export TEA_MCP_STORE_PASSPHRASE="<passphrase>"
 printf '%s' "$CLIENT_SECRET" | tea-mcp auth login https://mcp.example.com \
   --profile bot --grant client-credentials --client-id bot --client-secret-stdin
 tea-mcp auth status https://mcp.example.com --profile bot --json
+
+# Static bearer / API key login (origin-root key reuses safely across same-origin registry & vMCP paths)
+printf '%s' "$OBOT_API_KEY" | tea-mcp auth login https://obot.example.com \
+  --grant bearer --token-stdin --json
 
 # Local sandbox proxy (defaults to 127.0.0.1; non-loopback requires bearer token)
 # Check port occupancy first; hand off only the local URL, session name, token env var name, and close command

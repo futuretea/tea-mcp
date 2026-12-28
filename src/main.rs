@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use tea_mcp::cli::{AuthAction, Cli, Command, SessionAction};
+use tea_mcp::cli::{AuthAction, Cli, Command, RegistryAction, SessionAction};
 use tea_mcp::commands::dispatch;
 use tea_mcp::error::AppError;
 
@@ -19,6 +19,9 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
         }) => !args.follow,
         Some(Command::Auth {
             action: AuthAction::List | AuthAction::Status { .. } | AuthAction::Logout { .. },
+        }) => true,
+        Some(Command::Registry {
+            action: RegistryAction::Add(_) | RegistryAction::List | RegistryAction::Remove { .. },
         }) => true,
         Some(Command::Clean(args)) => args.dry_run || !(args.sessions || args.all),
         _ => false,

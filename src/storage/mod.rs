@@ -1,4 +1,5 @@
 pub mod credentials;
+pub mod registries;
 pub mod sessions;
 mod vault;
 

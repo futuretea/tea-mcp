@@ -8,4 +8,5 @@ pub mod mcp;
 pub mod output;
 pub mod paths;
 pub mod proxy;
+pub mod registry;
 pub mod storage;

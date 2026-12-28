@@ -63,9 +63,12 @@ pub fn normalize_server_url(raw: &str) -> Result<String, AppError> {
 }
 
 /// Derive a clean session name from a URL or config entry name.
+/// For path-bearing endpoints (e.g. `https://obot.example.com/mcp-connect/vmcp1abc`),
+/// appends the meaningful trailing path slug so distinct servers on the same host do not collide.
 pub fn derive_session_name(raw: &str) -> String {
     let base = if let Ok(url) = Url::parse(raw) {
-        url.host_str()
+        let host_part = url
+            .host_str()
             .map(|h| {
                 let parts: Vec<&str> = h.split('.').collect();
                 if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("mcp") {
@@ -74,27 +77,57 @@ pub fn derive_session_name(raw: &str) -> String {
                     parts[0].to_string()
                 }
             })
-            .unwrap_or_else(|| "session".into())
+            .unwrap_or_else(|| "session".into());
+        match meaningful_url_path_tail(&url) {
+            Some(tail) if !tail.eq_ignore_ascii_case(&host_part) => format!("{host_part}-{tail}"),
+            _ => host_part,
+        }
     } else {
         raw.to_string()
     };
 
-    let slug: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    slugify_identifier(&base, "session")
+}
+
+pub(crate) fn slugify_identifier(raw: &str, fallback: &str) -> String {
+    let mut slug = String::with_capacity(raw.len().min(64));
+    let mut prev_dash = false;
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            slug.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
     let trimmed = slug.trim_matches('-');
     if trimmed.is_empty() {
-        "session".into()
+        fallback.to_string()
     } else {
         trimmed.to_string()
     }
+}
+
+fn meaningful_url_path_tail(url: &Url) -> Option<String> {
+    let mut segments: Vec<&str> = url
+        .path_segments()?
+        .filter(|seg| !seg.trim().is_empty())
+        .collect();
+    while let Some(last) = segments.last() {
+        if matches!(
+            last.to_ascii_lowercase().as_str(),
+            "mcp" | "sse" | "rpc" | "api" | "v1" | "v2"
+        ) {
+            segments.pop();
+        } else {
+            break;
+        }
+    }
+    segments.last().map(|s| (*s).to_string())
 }
 
 /// Discover standard MCP config files in `cwd` (tagged `from_cwd = true`).

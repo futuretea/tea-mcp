@@ -2,6 +2,8 @@ pub mod auth;
 pub mod clean;
 pub mod misc;
 pub mod prompt;
+pub mod registry;
+mod registry_search;
 pub mod resource;
 pub mod session;
 mod session_attach;
@@ -240,6 +242,10 @@ pub async fn dispatch(cli: Cli) -> Result<ExitCode, AppError> {
         }
         Some(Command::Auth { action }) => {
             auth::run(&ctx, action).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Registry { action }) => {
+            registry::run(&ctx, action).await?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Tool { action }) => tool::run(&ctx, action).await,

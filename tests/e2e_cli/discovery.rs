@@ -31,6 +31,7 @@ async fn local_queries_do_not_start_the_tokio_worker_pool() {
         &["session", "list", "--json"],
         &["session", "logs", "demo", "--json"],
         &["auth", "list", "--json"],
+        &["registry", "list", "--json"],
         &["clean", "--all", "--dry-run", "--json"],
     ] {
         let result = run_cli(home.path(), None, args, &env, None).await;

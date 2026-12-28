@@ -12,6 +12,7 @@ use crate::error::AppError;
 use crate::storage::credentials::{
     CredentialBackend, auth_slot, build_credential_backend, remove_keychain_vault, session_slot,
 };
+use crate::storage::registries::RegistryStore;
 use crate::storage::sessions::{SessionRecord, SessionStore, is_bridge_alive};
 
 use super::CommandContext;
@@ -23,6 +24,7 @@ const CLEAN_FIELDS: &[&str] = &[
     "removedSessions",
     "removedProfiles",
     "removedLogs",
+    "removedRegistries",
 ];
 
 fn confirm_destructive_clean(ctx: &CommandContext, args: &CleanArgs) -> Result<(), AppError> {
@@ -214,6 +216,26 @@ fn clean_auth_profiles(
     Ok(removed)
 }
 
+fn clean_registries(ctx: &CommandContext, dry_run: bool) -> Result<Vec<String>, AppError> {
+    let store = RegistryStore::new(ctx.paths.clone());
+    match store.load() {
+        Ok(cfg) => {
+            let removed: Vec<String> = cfg.registries.keys().cloned().collect();
+            if !dry_run && !removed.is_empty() {
+                store.reset()?;
+            }
+            Ok(removed)
+        }
+        Err(_) if ctx.paths.registries_file().exists() => {
+            if !dry_run {
+                store.reset()?;
+            }
+            Ok(vec!["<corrupted registries.json>".to_string()])
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn emit_clean_summary(
     ctx: &CommandContext,
     dry_run: bool,
@@ -221,6 +243,7 @@ fn emit_clean_summary(
     removed_sessions: Vec<String>,
     removed_profiles: Vec<String>,
     removed_logs: Vec<String>,
+    removed_registries: Vec<String>,
 ) -> Result<(), AppError> {
     let summary = json!({
         "dryRun": dry_run,
@@ -228,17 +251,19 @@ fn emit_clean_summary(
         "removedSessions": removed_sessions,
         "removedProfiles": removed_profiles,
         "removedLogs": removed_logs,
+        "removedRegistries": removed_registries,
     });
     if ctx.output.json {
         ctx.emit_json(summary, CLEAN_FIELDS)?;
     } else {
         let verb = if dry_run { "Would remove" } else { "Removed" };
         println!(
-            "{verb}: {} bridge file(s), {} session(s), {} auth profile(s), {} log file(s).",
+            "{verb}: {} bridge file(s), {} session(s), {} auth profile(s), {} log file(s), {} registry source(s).",
             summary["removedBridges"].as_array().map_or(0, Vec::len),
             summary["removedSessions"].as_array().map_or(0, Vec::len),
             summary["removedProfiles"].as_array().map_or(0, Vec::len),
             summary["removedLogs"].as_array().map_or(0, Vec::len),
+            summary["removedRegistries"].as_array().map_or(0, Vec::len),
         );
     }
     Ok(())
@@ -248,7 +273,8 @@ pub async fn run_clean(ctx: &CommandContext, args: CleanArgs) -> Result<(), AppE
     let clean_sessions = args.all || args.sessions;
     let clean_auth = args.all || args.auth;
     let clean_logs = args.all || args.logs;
-    if clean_sessions || clean_auth || clean_logs {
+    let do_clean_registries = args.registries;
+    if clean_sessions || clean_auth || clean_logs || do_clean_registries {
         confirm_destructive_clean(ctx, &args)?;
     }
 
@@ -302,6 +328,12 @@ pub async fn run_clean(ctx: &CommandContext, args: CleanArgs) -> Result<(), AppE
         remove_keychain_vault(&ctx.paths)?;
     }
 
+    let removed_registries = if do_clean_registries {
+        clean_registries(ctx, args.dry_run)?
+    } else {
+        Vec::new()
+    };
+
     emit_clean_summary(
         ctx,
         args.dry_run,
@@ -309,5 +341,6 @@ pub async fn run_clean(ctx: &CommandContext, args: CleanArgs) -> Result<(), AppE
         removed_sessions,
         removed_profiles,
         removed_logs,
+        removed_registries,
     )
 }

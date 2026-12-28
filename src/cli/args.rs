@@ -1,4 +1,5 @@
-use crate::cli::{AuthAction, Cli, CliCredentialStore, Command, ResourceAction, SessionAction};
+use crate::cli::CliCredentialStore;
+pub use crate::cli::validate::validate_global_flags;
 use crate::error::{AppError, RedactedSecret};
 use serde_json::{Map, Value};
 use std::io::IsTerminal;
@@ -79,66 +80,6 @@ impl PromptGate {
     pub fn allow_mediated_interactive(&self, mediated: bool) -> bool {
         self.allow_interactive() || (mediated && !self.no_prompt && !self.ci)
     }
-}
-
-fn validate_auth_login_flags(args: &crate::cli::AuthLoginArgs) -> Result<(), AppError> {
-    if args.client_secret_stdin && args.client_key.is_some() {
-        return Err(AppError::usage(
-            "`--client-secret-stdin` and `--client-key` are mutually exclusive.",
-            Some(
-                "Choose either client_secret (`--client-secret-stdin`) or private_key_jwt (`--client-key`)."
-                    .into(),
-            ),
-        ));
-    }
-    if args.client_secret_stdin && args.redirect_url_stdin {
-        return Err(AppError::usage(
-            "`--client-secret-stdin` and `--redirect-url-stdin` cannot both read from stdin.",
-            Some("Pass the client secret via `TEA_MCP_CLIENT_SECRET` when using `--redirect-url-stdin`.".into()),
-        ));
-    }
-    Ok(())
-}
-
-pub fn validate_global_flags(cli: &Cli) -> Result<(), AppError> {
-    if cli.fields.is_some() && !cli.json {
-        return Err(AppError::usage(
-            "`--fields` requires `--json`.",
-            Some("Pass `--json --fields <f1,f2>` to project structured output.".into()),
-        ));
-    }
-
-    if let Some(cmd) = &cli.command {
-        match cmd {
-            Command::Session {
-                action: SessionAction::Connect(args),
-            } => {
-                if args.profile.is_some() && args.no_profile {
-                    return Err(AppError::usage(
-                        "`--profile` and `--no-profile` are mutually exclusive.",
-                        Some("Use either `--profile <name>` or `--no-profile`.".into()),
-                    ));
-                }
-            }
-            Command::Auth {
-                action: AuthAction::Login(args),
-            } => validate_auth_login_flags(args)?,
-            Command::Resource {
-                action: ResourceAction::Read { output, raw, .. },
-            } if cli.json && (output.is_some() || *raw) => {
-                return Err(AppError::usage(
-                    "`--json` cannot be combined with `-o/--output` or `--raw` on `resource read`.",
-                    Some(
-                        "Use `--json` alone for structured output, or `-o`/`--raw` for raw bytes."
-                            .into(),
-                    ),
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    Ok(())
 }
 
 fn parse_json_input_payload(
@@ -379,6 +320,7 @@ pub fn resolve_credential_store_choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::Cli;
     use clap::Parser;
     use serde_json::json;
 

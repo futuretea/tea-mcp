@@ -20,6 +20,7 @@ pub const SENSITIVE_TEA_MCP_ENV_VARS: &[&str] = &[
     "TEA_MCP_STORE_KEY_FILE",
     "TEA_MCP_PROXY_BEARER_TOKEN",
     "TEA_MCP_CLIENT_SECRET",
+    "TEA_MCP_BEARER_TOKEN",
 ];
 
 #[derive(Debug, Clone)]
@@ -69,6 +70,14 @@ impl AppPaths {
 
     pub fn profiles_lock_file(&self) -> PathBuf {
         self.home.join("profiles.lock")
+    }
+
+    pub fn registries_file(&self) -> PathBuf {
+        self.home.join("registries.json")
+    }
+
+    pub fn registries_lock_file(&self) -> PathBuf {
+        self.home.join("registries.lock")
     }
 
     pub fn encrypted_credentials_file(&self) -> PathBuf {

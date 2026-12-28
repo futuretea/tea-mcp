@@ -1,4 +1,5 @@
 pub mod args;
+mod validate;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -6,10 +7,11 @@ use std::path::PathBuf;
 
 const ROOT_AFTER_HELP: &str = "\
 JSON FIELDS (bare invocation)
-  sessions, auth
+  sessions, auth, registries
 
 EXAMPLES
-  tea-mcp                                     Overview of live sessions & auth profiles
+  tea-mcp                                     Overview of live sessions, auth & registries
+  tea-mcp registry search \"github\" --json     Discover MCP servers from configured registries
   tea-mcp session connect mcp.example.com     Start a persistent session
   tea-mcp grep \"search\" --json                Find matching tools across all sessions
   tea-mcp tool call -s example search q:=mcp  Call a tool with typed args
@@ -99,10 +101,16 @@ pub enum Command {
         #[command(subcommand)]
         action: SessionAction,
     },
-    /// Manage OAuth 2.1 authentication profiles
+    /// Manage OAuth 2.1 and bearer token authentication profiles
     Auth {
         #[command(subcommand)]
         action: AuthAction,
+    },
+    /// Discover MCP servers from standard MCP Registry (v0.1) endpoints
+    #[command(alias = "reg")]
+    Registry {
+        #[command(subcommand)]
+        action: RegistryAction,
     },
     /// Discover and call MCP tools
     #[command(alias = "t")]
@@ -193,6 +201,8 @@ pub struct SessionConnectArgs {
     pub stdio: bool,
     #[arg(long = "trust-cwd-config")]
     pub trust_cwd_config: bool,
+    #[arg(long = "registry")]
+    pub registry: Option<String>,
     #[arg(long = "proxy")]
     pub proxy: Option<String>,
     #[arg(long = "proxy-bearer-token-stdin")]
@@ -251,6 +261,8 @@ pub enum AuthGrant {
     AuthorizationCode,
     #[value(name = "client-credentials")]
     ClientCredentials,
+    #[value(name = "bearer")]
+    Bearer,
 }
 
 #[derive(Debug, clap::Args)]
@@ -263,6 +275,8 @@ pub struct AuthLoginArgs {
     pub profile: String,
     #[arg(long = "grant", value_enum, default_value_t = AuthGrant::AuthorizationCode)]
     pub grant: AuthGrant,
+    #[arg(long = "token-stdin")]
+    pub token_stdin: bool,
     #[arg(long = "scope")]
     pub scope: Option<String>,
     #[arg(long = "client-id", env = "TEA_MCP_CLIENT_ID")]
@@ -390,9 +404,68 @@ pub struct GrepArgs {
     pub max_results: Option<usize>,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum RegistryAction {
+    /// Register a named MCP Registry source
+    Add(RegistryAddArgs),
+    /// List configured MCP Registry sources
+    #[command(alias = "ls")]
+    List,
+    /// Remove a configured MCP Registry source
+    #[command(alias = "rm")]
+    Remove { name: String },
+    /// Search MCP servers across configured registries or a direct registry URL
+    Search(RegistrySearchArgs),
+    /// Show detailed metadata for a registry server
+    Show(RegistryShowArgs),
+}
+
+#[derive(Debug, clap::Args)]
+#[command(after_help = "JSON FIELDS\n  name, baseUrl, profile, insecure, createdAt, updatedAt")]
+pub struct RegistryAddArgs {
+    pub name: String,
+    pub url: String,
+    #[arg(long = "profile")]
+    pub profile: Option<String>,
+    #[arg(long = "insecure")]
+    pub insecure: bool,
+}
+
+#[derive(Debug, clap::Args)]
+#[command(after_help = "JSON FIELDS\n  servers, count, nextCursor, errors")]
+pub struct RegistrySearchArgs {
+    pub query: Option<String>,
+    #[arg(long = "registry")]
+    pub registry: Option<String>,
+    #[arg(long = "profile")]
+    pub profile: Option<String>,
+    #[arg(long = "no-profile")]
+    pub no_profile: bool,
+    #[arg(long = "limit", default_value_t = 50)]
+    pub limit: usize,
+    #[arg(long = "cursor")]
+    pub cursor: Option<String>,
+    #[arg(long = "all-pages")]
+    pub all_pages: bool,
+}
+
 #[derive(Debug, clap::Args)]
 #[command(
-    after_help = "JSON FIELDS\n  dryRun, removedBridges, removedSessions, removedProfiles, removedLogs"
+    after_help = "JSON FIELDS\n  registry, name, title, description, readme, version, transport, connectUrl, connectRef, suggestedName, configurationRequired, configurationMessage, remotes, packages, websiteUrl, repository, _meta"
+)]
+pub struct RegistryShowArgs {
+    pub server: String,
+    #[arg(long = "registry")]
+    pub registry: Option<String>,
+    #[arg(long = "profile")]
+    pub profile: Option<String>,
+    #[arg(long = "no-profile")]
+    pub no_profile: bool,
+}
+
+#[derive(Debug, clap::Args)]
+#[command(
+    after_help = "JSON FIELDS\n  dryRun, removedBridges, removedSessions, removedProfiles, removedLogs, removedRegistries"
 )]
 pub struct CleanArgs {
     #[arg(long = "sessions")]
@@ -401,6 +474,8 @@ pub struct CleanArgs {
     pub auth: bool,
     #[arg(long = "logs")]
     pub logs: bool,
+    #[arg(long = "registries")]
+    pub registries: bool,
     #[arg(long = "all")]
     pub all: bool,
     #[arg(long = "dry-run")]

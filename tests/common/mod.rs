@@ -50,7 +50,7 @@ impl CatalogProbe {
 #[derive(Clone)]
 pub struct E2eMcpServer {
     pub modern: bool,
-    catalog: Arc<CatalogProbe>,
+    pub catalog: Arc<CatalogProbe>,
     pub resource_body: Arc<RwLock<String>>,
     pub updates: broadcast::Sender<String>,
     pub create_item_calls: Arc<AtomicUsize>,
@@ -526,6 +526,7 @@ pub async fn run_cli(
         .env_remove("TEA_MCP_FORCE_KEYCHAIN_UNAVAILABLE")
         .env_remove("TEA_MCP_PROXY_BEARER_TOKEN")
         .env_remove("TEA_MCP_CLIENT_SECRET")
+        .env_remove("TEA_MCP_BEARER_TOKEN")
         .env("NO_COLOR", "1");
     if let Some(dir) = cwd {
         cmd.current_dir(dir);

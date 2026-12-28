@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use crate::auth::{canonical_profile_key, run_auth_login};
-use crate::cli::{AuthAction, AuthLoginArgs};
+use crate::auth::{AuthLoginSecrets, canonical_profile_key, run_auth_login};
+use crate::cli::{AuthAction, AuthGrant, AuthLoginArgs};
 use crate::error::{AppError, RedactedSecret};
 use crate::output::format_timestamp;
 use crate::storage::credentials::{CredentialBackend, auth_slot, build_credential_backend};
@@ -43,6 +43,18 @@ async fn run_login(ctx: &CommandContext, args: AuthLoginArgs) -> Result<(), AppE
             .filter(|v| !v.is_empty())
             .map(RedactedSecret::new)
     };
+    let bearer_token = if args.grant == AuthGrant::Bearer {
+        if args.token_stdin {
+            Some(read_secret_from_stdin("--token-stdin")?)
+        } else {
+            std::env::var("TEA_MCP_BEARER_TOKEN")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(RedactedSecret::new)
+        }
+    } else {
+        None
+    };
 
     let backend: Arc<dyn CredentialBackend> = Arc::from(build_credential_backend(
         ctx.paths.clone(),
@@ -57,7 +69,10 @@ async fn run_login(ctx: &CommandContext, args: AuthLoginArgs) -> Result<(), AppE
         backend,
         &store,
         ctx.prompt_gate,
-        client_secret,
+        AuthLoginSecrets {
+            client_secret,
+            bearer_token,
+        },
         ctx.insecure,
     )
     .await?;

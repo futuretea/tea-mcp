@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::auth::canonical_profile_key;
+use crate::auth::{ResolvedProfileTarget, is_local_credential_store_error, resolve_profile_target};
 use crate::bridge::client::{send_session_request, spawn_bridge_with_status};
 use crate::bridge::protocol::{BridgeBootstrapFrame, IpcMethod};
 use crate::cli::SessionEnsureArgs;
@@ -49,7 +49,7 @@ fn compute_config_fingerprint(
     target: &SessionTargetSpec,
     headers: &BTreeMap<String, RedactedSecret>,
     env: &BTreeMap<String, RedactedSecret>,
-    profile: Option<&str>,
+    resolved_profile: Option<&ResolvedProfileTarget>,
     insecure: bool,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -57,7 +57,18 @@ fn compute_config_fingerprint(
     hasher.update(b"target:");
     hasher.update(target_json.as_bytes());
     hasher.update(b"\nprofile:");
-    hasher.update(profile.unwrap_or("").as_bytes());
+    if let Some(p) = resolved_profile {
+        hasher.update(p.key.as_bytes());
+        hasher.update(b"|");
+        hasher.update(p.grant.as_bytes());
+        hasher.update(b"|");
+        hasher.update(
+            p.updated_at
+                .timestamp_nanos_opt()
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+    }
     hasher.update(b"\ninsecure:");
     hasher.update(if insecure { b"1" } else { b"0" });
     for (k, v) in headers {
@@ -128,22 +139,6 @@ fn read_ensure_request(args: &SessionEnsureArgs) -> Result<SessionEnsureRequest,
         return Err(AppError::usage("`name` must be non-empty.", None));
     }
     Ok(req)
-}
-
-fn is_local_credential_store_error(lower: &str) -> bool {
-    [
-        "keychain",
-        "master key",
-        "decrypt",
-        "passphrase",
-        "credentials.enc",
-        "keychain-vault.enc",
-        "encrypted-file",
-        "credential store",
-        "vault",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
 }
 
 fn map_needs_auth_if_applicable(
@@ -401,15 +396,15 @@ pub(super) async fn run_ensure(
 
     let store = SessionStore::new(ctx.paths.clone());
     let profiles = store.load_profiles()?;
-    let (resolved_profile, profile_server_url) = match &target {
+    let resolved_target = match &target {
         SessionTargetSpec::Http { url } if !has_auth_header && req.auto_oauth => {
-            if let Ok(key) = canonical_profile_key(url, &requested_profile_name)
-                && profiles.profiles.contains_key(&key)
-            {
-                (Some(requested_profile_name.clone()), Some(url.clone()))
-            } else {
-                (None, None)
-            }
+            resolve_profile_target(url, &requested_profile_name, &profiles)?
+        }
+        _ => None,
+    };
+    let (resolved_profile, profile_server_url) = match (&target, &resolved_target) {
+        (SessionTargetSpec::Http { url }, Some(_)) => {
+            (Some(requested_profile_name.clone()), Some(url.clone()))
         }
         _ => (None, None),
     };
@@ -418,7 +413,7 @@ pub(super) async fn run_ensure(
         &target,
         &req.headers,
         &req.env,
-        resolved_profile.as_deref(),
+        resolved_target.as_ref(),
         insecure,
     );
 

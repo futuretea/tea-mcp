@@ -51,6 +51,7 @@ impl ServerHandler for StdioEchoServer {
             "TEA_MCP_STORE_KEY_FILE",
             "TEA_MCP_PROXY_BEARER_TOKEN",
             "TEA_MCP_CLIENT_SECRET",
+            "TEA_MCP_BEARER_TOKEN",
         ]
         .into_iter()
         .filter(|k| std::env::var_os(k).is_some())
@@ -121,6 +122,7 @@ async fn main() {
             .env("TEA_MCP_STORE_KEY_FILE", "/tmp/fake-key-file")
             .env("TEA_MCP_PROXY_BEARER_TOKEN", "fake-proxy-token")
             .env("TEA_MCP_CLIENT_SECRET", "fake-client-secret")
+            .env("TEA_MCP_BEARER_TOKEN", "fake-bearer-token")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .output()

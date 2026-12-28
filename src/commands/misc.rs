@@ -16,10 +16,12 @@ use crate::cli::{Cli, GrepArgs};
 use crate::error::{AppError, ExitStatus};
 use crate::output::format_timestamp;
 use crate::paths::AppPaths;
+use crate::storage::registries::RegistryStore;
 use crate::storage::sessions::{SessionRecord, SessionStatus, SessionStore};
 
 use super::CommandContext;
 use super::auth::profile_to_json;
+use super::registry::record_to_json;
 use super::session::{effective_status, format_target};
 
 const GREP_FIELDS: &[&str] = &["session", "tools", "instructions", "resources", "prompts"];
@@ -28,6 +30,7 @@ pub fn run_overview(ctx: &CommandContext) -> Result<(), AppError> {
     let store = SessionStore::new(ctx.paths.clone());
     let sessions_reg = store.load_sessions()?;
     let profiles_reg = store.load_profiles()?;
+    let registries_cfg = RegistryStore::new(ctx.paths.clone()).load()?;
 
     let sessions: Vec<Value> = sessions_reg
         .sessions
@@ -49,11 +52,16 @@ pub fn run_overview(ctx: &CommandContext) -> Result<(), AppError> {
         .values()
         .map(|m| profile_to_json(m, ctx.output.is_tty))
         .collect();
+    let registries: Vec<Value> = registries_cfg
+        .registries
+        .values()
+        .map(|r| record_to_json(r, ctx.output.is_tty))
+        .collect();
 
     if ctx.output.json {
         ctx.emit_json(
-            json!({ "sessions": sessions, "auth": auth }),
-            &["sessions", "auth"],
+            json!({ "sessions": sessions, "auth": auth, "registries": registries }),
+            &["sessions", "auth", "registries"],
         )?;
     } else {
         println!("Sessions ({}):", sessions.len());
@@ -78,6 +86,18 @@ pub fn run_overview(ctx: &CommandContext) -> Result<(), AppError> {
                     "  {} ({})",
                     a["serverUrl"].as_str().unwrap_or(""),
                     a["profile"].as_str().unwrap_or("")
+                );
+            }
+        }
+        println!("Registries ({}):", registries.len());
+        if registries.is_empty() {
+            println!("  (none)");
+        } else {
+            for r in &registries {
+                println!(
+                    "  {} -> {}",
+                    r["name"].as_str().unwrap_or(""),
+                    r["baseUrl"].as_str().unwrap_or("")
                 );
             }
         }
@@ -303,14 +323,17 @@ pub fn print_skill_guide() {
         "\
 # tea-mcp Agent Guide
 1. Discover live sessions:       tea-mcp --json
-2. Search tools across sessions: tea-mcp grep \"<query>\" --json --fields session,tools
-3. Inspect a tool schema:        tea-mcp tool get -s <session> <tool> --json --fields name,inputSchema
-4. Call a tool (typed args):     tea-mcp tool call -s <session> <tool> key:=value --json
+2. Discover from MCP registries: tea-mcp registry search \"<query>\" --json
+   Connect a discovered server:  tea-mcp session connect registry:<alias>/<server> --json
+3. Search tools across sessions: tea-mcp grep \"<query>\" --json --fields session,tools
+4. Inspect a tool schema:        tea-mcp tool get -s <session> <tool> --json --fields name,inputSchema
+5. Call a tool (typed args):     tea-mcp tool call -s <session> <tool> key:=value --json
    Or raw JSON input:            tea-mcp tool call -s <session> <tool> --input '{{\"key\":\"val\"}}' --json
-5. Non-idempotent rule:          On exit code 3 (disconnect/timeout) during `tool call`, NEVER blindly retry;
+6. Non-idempotent rule:          On exit code 3 (disconnect/timeout) during `tool call`, NEVER blindly retry;
                                  inspect `tea-mcp session logs <session>` first.
-6. Headless credentials:         Set TEA_MCP_CREDENTIAL_STORE=encrypted-file and TEA_MCP_STORE_PASSPHRASE.
-7. Exit codes:                   0=ok 1=usage 2=server/tool 3=network 4=auth 5=not-found 130=cancelled"
+7. Headless credentials:         Set TEA_MCP_CREDENTIAL_STORE=encrypted-file and TEA_MCP_STORE_PASSPHRASE.
+   API key / bearer token login: printf '%s' \"$TOKEN\" | tea-mcp auth login <origin> --grant bearer --token-stdin
+8. Exit codes:                   0=ok 1=usage 2=server/tool 3=network 4=auth 5=not-found 130=cancelled"
     );
 }
 

@@ -1,5 +1,11 @@
+pub mod bearer;
 mod callback;
 pub mod store;
+
+pub use bearer::{
+    GRANT_BEARER, ResolvedProfileTarget, is_local_credential_store_error, origin_root_profile_key,
+    resolve_profile_target,
+};
 
 #[cfg(test)]
 use crate::auth::callback::parse_redirect_url_query;
@@ -359,30 +365,62 @@ async fn probe_credential_backend(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_auth_login(
+pub struct AuthLoginSecrets {
+    pub client_secret: Option<RedactedSecret>,
+    pub bearer_token: Option<RedactedSecret>,
+}
+
+pub enum ResolvedRuntimeAuth {
+    OAuth(Box<AuthorizationManager>),
+    Bearer(RedactedSecret),
+}
+
+async fn run_bearer_login(
     args: &AuthLoginArgs,
-    paths: &AppPaths,
-    _store_choice: &CredentialStoreChoice,
+    server_url: String,
+    profile_key: String,
     backend: Arc<dyn CredentialBackend>,
     sessions: &SessionStore,
-    prompt_gate: PromptGate,
-    client_secret: Option<RedactedSecret>,
+    bearer_token: Option<RedactedSecret>,
+) -> Result<AuthProfileMeta, AppError> {
+    let raw_token = bearer_token.ok_or_else(|| {
+        AppError::usage(
+            "`--grant bearer` requires a token via `--token-stdin` or `TEA_MCP_BEARER_TOKEN`.",
+            Some("Pipe the token via `printf '%s' \"$TOKEN\" | tea-mcp auth login <url> --grant bearer --token-stdin`.".into()),
+        )
+    })?;
+    let validated = bearer::validate_bearer_token(&raw_token)?;
+    bearer::save_bearer_credential(&profile_key, &validated, Arc::clone(&backend)).await?;
+    let meta = AuthProfileMeta {
+        key: profile_key.clone(),
+        profile: args.profile.clone(),
+        server_url,
+        issuer: None,
+        grant: GRANT_BEARER.to_string(),
+        scopes: vec![],
+        expires_at: None,
+        store_backend: backend.backend_name().to_string(),
+        updated_at: Utc::now(),
+    };
+    let meta_clone = meta.clone();
+    sessions.update_profiles(|reg| {
+        reg.profiles.insert(profile_key, meta_clone);
+        Ok(())
+    })?;
+    Ok(meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_oauth_login(
+    args: &AuthLoginArgs,
+    server_url: String,
+    profile_key: String,
+    paths: &AppPaths,
+    backend: Arc<dyn CredentialBackend>,
+    sessions: &SessionStore,
+    client_secret: Option<&RedactedSecret>,
     insecure: bool,
 ) -> Result<AuthProfileMeta, AppError> {
-    if args.grant == AuthGrant::AuthorizationCode
-        && !prompt_gate.allow_mediated_interactive(args.progress_jsonl && args.redirect_url_stdin)
-    {
-        return Err(AppError::usage(
-            "`auth login --grant authorization-code` requires an interactive TTY for browser authorization.",
-            Some("In non-interactive / CI environments, use `--grant client-credentials --client-id <id> --client-secret-stdin` (or `--client-key <pem>`).".into()),
-        ));
-    }
-
-    let server_url = normalize_server_url(&args.server)?;
-    let profile_key = canonical_profile_key(&server_url, &args.profile)?;
-    probe_credential_backend(&backend, &profile_key).await?;
-
     let scopes: Vec<String> = args
         .scope
         .as_deref()
@@ -403,22 +441,16 @@ pub async fn run_auth_login(
                 args,
                 &server_url,
                 &scopes,
-                client_secret.as_ref(),
+                client_secret,
                 &mut manager,
                 &cred_store,
             )
             .await?
         }
         AuthGrant::AuthorizationCode => {
-            run_authorization_code_grant(
-                args,
-                &server_url,
-                &scopes,
-                client_secret.as_ref(),
-                manager,
-            )
-            .await?
+            run_authorization_code_grant(args, &server_url, &scopes, client_secret, manager).await?
         }
+        AuthGrant::Bearer => unreachable!(),
     };
 
     let meta = AuthProfileMeta {
@@ -438,6 +470,86 @@ pub async fn run_auth_login(
         Ok(())
     })?;
     Ok(meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_auth_login(
+    args: &AuthLoginArgs,
+    paths: &AppPaths,
+    _store_choice: &CredentialStoreChoice,
+    backend: Arc<dyn CredentialBackend>,
+    sessions: &SessionStore,
+    prompt_gate: PromptGate,
+    secrets: AuthLoginSecrets,
+    insecure: bool,
+) -> Result<AuthProfileMeta, AppError> {
+    if args.grant == AuthGrant::AuthorizationCode
+        && !prompt_gate.allow_mediated_interactive(args.progress_jsonl && args.redirect_url_stdin)
+    {
+        return Err(AppError::usage(
+            "`auth login --grant authorization-code` requires an interactive TTY for browser authorization.",
+            Some("In non-interactive / CI environments, use `--grant client-credentials --client-id <id> --client-secret-stdin` (or `--client-key <pem>`), or `--grant bearer --token-stdin`.".into()),
+        ));
+    }
+
+    let server_url = normalize_server_url(&args.server)?;
+    let profile_key = canonical_profile_key(&server_url, &args.profile)?;
+    probe_credential_backend(&backend, &profile_key).await?;
+
+    if args.grant == AuthGrant::Bearer {
+        return run_bearer_login(
+            args,
+            server_url,
+            profile_key,
+            backend,
+            sessions,
+            secrets.bearer_token,
+        )
+        .await;
+    }
+
+    run_oauth_login(
+        args,
+        server_url,
+        profile_key,
+        paths,
+        backend,
+        sessions,
+        secrets.client_secret.as_ref(),
+        insecure,
+    )
+    .await
+}
+
+pub async fn build_runtime_auth(
+    server_url: &str,
+    profile: &str,
+    paths: &AppPaths,
+    backend: Arc<dyn CredentialBackend>,
+    insecure: bool,
+    secret_sink: Option<Arc<std::sync::RwLock<Vec<String>>>>,
+) -> Result<Option<ResolvedRuntimeAuth>, AppError> {
+    let profiles = SessionStore::new(paths.clone()).load_profiles()?;
+    if let Some(target) = resolve_profile_target(server_url, profile, &profiles)? {
+        if target.grant == GRANT_BEARER {
+            return bearer::load_bearer_credential(&target.key, backend, secret_sink)
+                .await
+                .map(|opt| opt.map(ResolvedRuntimeAuth::Bearer));
+        }
+        return build_runtime_auth_manager(
+            &target.server_url,
+            &target.profile,
+            paths,
+            backend,
+            insecure,
+            secret_sink,
+        )
+        .await
+        .map(|opt| opt.map(|mgr| ResolvedRuntimeAuth::OAuth(Box::new(mgr))));
+    }
+    build_runtime_auth_manager(server_url, profile, paths, backend, insecure, secret_sink)
+        .await
+        .map(|opt| opt.map(|mgr| ResolvedRuntimeAuth::OAuth(Box::new(mgr))))
 }
 
 pub async fn build_runtime_auth_manager(

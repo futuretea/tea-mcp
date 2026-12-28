@@ -22,6 +22,7 @@ async fn auth_login_rejects_authorization_code_when_prompt_gate_disallows_intera
         server: "https://mcp.example.com".into(),
         profile: "default".into(),
         grant: AuthGrant::AuthorizationCode,
+        token_stdin: false,
         scope: None,
         client_id: None,
         client_secret_stdin: false,
@@ -43,7 +44,17 @@ async fn auth_login_rejects_authorization_code_when_prompt_gate_disallows_intera
         ci: true,
     };
     let err = run_auth_login(
-        &args, &paths, &choice, backend, &sessions, non_tty, None, false,
+        &args,
+        &paths,
+        &choice,
+        backend,
+        &sessions,
+        non_tty,
+        AuthLoginSecrets {
+            client_secret: None,
+            bearer_token: None,
+        },
+        false,
     )
     .await
     .unwrap_err();
@@ -91,6 +102,7 @@ async fn client_credentials_login_persists_encrypted_token_and_metadata() {
         server: base_url.clone(),
         profile: "ci".into(),
         grant: AuthGrant::ClientCredentials,
+        token_stdin: false,
         scope: Some("tools:read".into()),
         client_id: Some("ci-bot".into()),
         client_secret_stdin: true,
@@ -119,7 +131,10 @@ async fn client_credentials_login_persists_encrypted_token_and_metadata() {
         Arc::clone(&backend),
         &sessions,
         non_tty,
-        Some(RedactedSecret::new("secret-xyz")),
+        AuthLoginSecrets {
+            client_secret: Some(RedactedSecret::new("secret-xyz")),
+            bearer_token: None,
+        },
         false,
     )
     .await
@@ -410,6 +425,7 @@ async fn authorization_code_pkce_dcr_callback_persists_encrypted_token_and_loads
         server: base_url.clone(),
         profile: "browser".into(),
         grant: AuthGrant::AuthorizationCode,
+        token_stdin: false,
         scope: Some("tools:read".into()),
         client_id: None,
         client_secret_stdin: false,
@@ -543,6 +559,7 @@ async fn authorization_code_callback_rejects_mismatched_state_and_access_denied(
             server: base_url.clone(),
             profile: case_name.into(),
             grant: AuthGrant::AuthorizationCode,
+            token_stdin: false,
             scope: None,
             client_id: Some("pre-reg-client".into()),
             client_secret_stdin: false,
@@ -728,6 +745,7 @@ async fn client_credentials_private_key_jwt_signs_assertion_and_persists_token()
             server: base_url.clone(),
             profile: "jwt-ci".into(),
             grant: AuthGrant::ClientCredentials,
+            token_stdin: false,
             scope: Some("tools:read".into()),
             client_id: Some("jwt-bot".into()),
             client_secret_stdin: false,
@@ -756,7 +774,10 @@ async fn client_credentials_private_key_jwt_signs_assertion_and_persists_token()
             Arc::clone(&backend),
             &sessions,
             non_tty,
-            None,
+            AuthLoginSecrets {
+                client_secret: None,
+                bearer_token: None,
+            },
             false,
         )
         .await
@@ -788,6 +809,7 @@ async fn bind_oauth_callback_listener_enforces_loopback_and_brackets_ipv6() {
         server: "https://mcp.example.com".into(),
         profile: "default".into(),
         grant: AuthGrant::AuthorizationCode,
+        token_stdin: false,
         scope: None,
         client_id: None,
         client_secret_stdin: false,

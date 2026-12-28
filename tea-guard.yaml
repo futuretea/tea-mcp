@@ -45,6 +45,7 @@ graph:
             - "src/mcp/**"
             - "src/auth/**"
             - "src/proxy/**"
+            - "src/registry/**"
         - name: bridge
           paths:
             - "src/bridge/**"
