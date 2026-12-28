@@ -103,19 +103,14 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
-            bin: tea-mcp
           - target: x86_64-apple-darwin
             os: macos-latest
-            bin: tea-mcp
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
-            bin: tea-mcp
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            bin: tea-mcp
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            bin: tea-mcp.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -139,20 +134,23 @@ jobs:
         run: |
           set -euo pipefail
 
-          cargo build --release --locked --target "$TARGET"
+          cargo build --release --locked --workspace --bins --target "$TARGET"
           bin="target/${TARGET}/release/tea-mcp"
+          obot_bin="target/${TARGET}/release/tea-mcp-cred-obot"
 
           if [[ "$TARGET" == *-apple-darwin ]]; then
             expected_arch="${TARGET%%-*}"
             if [[ "$expected_arch" == "aarch64" ]]; then
               expected_arch="arm64"
             fi
-            actual_arch="$(lipo -archs "$bin")"
-            echo "Mach-O arch: $actual_arch (expected: $expected_arch)"
-            if [[ "$actual_arch" != "$expected_arch" ]]; then
-              echo "Error: unexpected Mach-O arch '$actual_arch' for $TARGET" >&2
-              exit 1
-            fi
+            for candidate in "$bin" "$obot_bin"; do
+              actual_arch="$(lipo -archs "$candidate")"
+              echo "Mach-O arch ($candidate): $actual_arch (expected: $expected_arch)"
+              if [[ "$actual_arch" != "$expected_arch" ]]; then
+                echo "Error: unexpected Mach-O arch '$actual_arch' for $candidate ($TARGET)" >&2
+                exit 1
+              fi
+            done
           fi
 
           host_arch="$(uname -m)"
@@ -166,9 +164,9 @@ jobs:
 
           if [[ "$run_smoke" == "true" ]]; then
             version_out="$("$bin" --version)"
-            echo "Smoke test --version: $version_out"
+            echo "Smoke test tea-mcp --version: $version_out"
             if [[ "$version_out" != *"tea-mcp ${CRATE_VERSION}"* ]]; then
-              echo "Error: unexpected --version output: $version_out" >&2
+              echo "Error: unexpected tea-mcp --version output: $version_out" >&2
               exit 1
             fi
 
@@ -177,16 +175,39 @@ jobs:
               echo "Error: 'tea-mcp help --skill' returned empty output" >&2
               exit 1
             fi
+
+            obot_version_out="$("$obot_bin" --version)"
+            echo "Smoke test tea-mcp-cred-obot --version: $obot_version_out"
+            if [[ "$obot_version_out" != *"tea-mcp-cred-obot ${CRATE_VERSION}"* ]]; then
+              echo "Error: unexpected tea-mcp-cred-obot --version output: $obot_version_out" >&2
+              exit 1
+            fi
+
+            obot_help_out="$("$obot_bin" --help)"
+            if [[ -z "$obot_help_out" ]]; then
+              echo "Error: 'tea-mcp-cred-obot --help' returned empty output" >&2
+              exit 1
+            fi
           fi
 
           stage_dir="tea-mcp-${RELEASE_TAG}-${TARGET}"
-          mkdir -p "dist/${stage_dir}" "dist/bin/${TARGET}" out
+          obot_stage_dir="tea-mcp-cred-obot-${RELEASE_TAG}-${TARGET}"
+          mkdir -p "dist/${stage_dir}" "dist/${obot_stage_dir}" "dist/bin/${TARGET}" out
+
           cp "$bin" LICENSE README.md "dist/${stage_dir}/"
           chmod 0755 "dist/${stage_dir}/tea-mcp"
           cp "$bin" "dist/bin/${TARGET}/tea-mcp"
           chmod 0755 "dist/bin/${TARGET}/tea-mcp"
           tar -czf "out/${stage_dir}.tar.gz" -C dist "$stage_dir"
-          ls -lh "out/${stage_dir}.tar.gz"
+
+          cp "$obot_bin" LICENSE "dist/${obot_stage_dir}/"
+          cp plugins/tea-mcp-cred-obot/README.md "dist/${obot_stage_dir}/README.md"
+          chmod 0755 "dist/${obot_stage_dir}/tea-mcp-cred-obot"
+          cp "$obot_bin" "dist/bin/${TARGET}/tea-mcp-cred-obot"
+          chmod 0755 "dist/bin/${TARGET}/tea-mcp-cred-obot"
+          tar -czf "out/${obot_stage_dir}.tar.gz" -C dist "$obot_stage_dir"
+
+          ls -lh "out/${stage_dir}.tar.gz" "out/${obot_stage_dir}.tar.gz"
 
       - name: Build, smoke-test, and package (Windows)
         if: runner.os == 'Windows'
@@ -198,16 +219,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
 
-          cargo build --release --locked --target $env:TARGET
+          cargo build --release --locked --workspace --bins --target $env:TARGET
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $bin = "target\$($env:TARGET)\release\tea-mcp.exe"
+          $obotBin = "target\$($env:TARGET)\release\tea-mcp-cred-obot.exe"
 
           $versionOut = (& $bin --version) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "Smoke test --version: $versionOut"
+          Write-Host "Smoke test tea-mcp --version: $versionOut"
           if ($versionOut -notlike "*tea-mcp $($env:CRATE_VERSION)*") {
-            Write-Error "Unexpected --version output: $versionOut"
+            Write-Error "Unexpected tea-mcp --version output: $versionOut"
             exit 1
           }
 
@@ -218,16 +240,40 @@ jobs:
             exit 1
           }
 
+          $obotVersionOut = (& $obotBin --version) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Smoke test tea-mcp-cred-obot --version: $obotVersionOut"
+          if ($obotVersionOut -notlike "*tea-mcp-cred-obot $($env:CRATE_VERSION)*") {
+            Write-Error "Unexpected tea-mcp-cred-obot --version output: $obotVersionOut"
+            exit 1
+          }
+
+          $obotHelpOut = (& $obotBin --help) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ([string]::IsNullOrWhiteSpace($obotHelpOut)) {
+            Write-Error "'tea-mcp-cred-obot --help' returned empty output"
+            exit 1
+          }
+
           $stageDir = "tea-mcp-$($env:RELEASE_TAG)-$($env:TARGET)"
           $stagePath = Join-Path "dist" $stageDir
+          $obotStageDir = "tea-mcp-cred-obot-$($env:RELEASE_TAG)-$($env:TARGET)"
+          $obotStagePath = Join-Path "dist" $obotStageDir
           $rawBinDir = Join-Path "dist\bin" $env:TARGET
-          New-Item -ItemType Directory -Force -Path $stagePath, $rawBinDir, "out" | Out-Null
+          New-Item -ItemType Directory -Force -Path $stagePath, $obotStagePath, $rawBinDir, "out" | Out-Null
+
           Copy-Item $bin, "LICENSE", "README.md" -Destination $stagePath
           Copy-Item $bin -Destination (Join-Path $rawBinDir "tea-mcp.exe")
-
           $archivePath = Join-Path "out" "${stageDir}.zip"
           Compress-Archive -Path $stagePath -DestinationPath $archivePath -Force
-          Get-Item $archivePath | Format-List Name, Length
+
+          Copy-Item $obotBin, "LICENSE" -Destination $obotStagePath
+          Copy-Item "plugins\tea-mcp-cred-obot\README.md" -Destination (Join-Path $obotStagePath "README.md")
+          Copy-Item $obotBin -Destination (Join-Path $rawBinDir "tea-mcp-cred-obot.exe")
+          $obotArchivePath = Join-Path "out" "${obotStageDir}.zip"
+          Compress-Archive -Path $obotStagePath -DestinationPath $obotArchivePath -Force
+
+          Get-Item $archivePath, $obotArchivePath | Format-List Name, Length
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -240,7 +286,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bin-${{ matrix.target }}
-          path: dist/bin/${{ matrix.target }}/${{ matrix.bin }}
+          path: dist/bin/${{ matrix.target }}/*
           overwrite: true
           if-no-files-found: error
           retention-days: 7
@@ -264,8 +310,8 @@ jobs:
 
           cd dist
           mapfile -t archives < <(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -printf '%f\n' | LC_ALL=C sort)
-          if [[ "${#archives[@]}" -ne 5 ]]; then
-            echo "Error: expected 5 release archives, found ${#archives[@]}: ${archives[*]}" >&2
+          if [[ "${#archives[@]}" -ne 10 ]]; then
+            echo "Error: expected 10 release archives (5 tea-mcp + 5 tea-mcp-cred-obot), found ${#archives[@]}: ${archives[*]}" >&2
             exit 1
           fi
 
@@ -373,7 +419,6 @@ jobs:
             --out-dir dist/npm
 
       - name: Dry-run pack & launcher smoke test
-        if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           VERSION: ${{ needs.validate.outputs.crate_version }}
@@ -385,7 +430,13 @@ jobs:
             dist/npm/tea-mcp-linux-x64-gnu \
             dist/npm/tea-mcp-linux-arm64-gnu \
             dist/npm/tea-mcp-win32-x64-msvc \
-            dist/npm/tea-mcp; do
+            dist/npm/tea-mcp \
+            dist/npm/tea-mcp-cred-obot-darwin-arm64 \
+            dist/npm/tea-mcp-cred-obot-darwin-x64 \
+            dist/npm/tea-mcp-cred-obot-linux-x64-gnu \
+            dist/npm/tea-mcp-cred-obot-linux-arm64-gnu \
+            dist/npm/tea-mcp-cred-obot-win32-x64-msvc \
+            dist/npm/tea-mcp-cred-obot; do
             echo "=== npm pack --dry-run: $dir ==="
             (cd "$dir" && npm pack --dry-run)
           done
@@ -395,9 +446,9 @@ jobs:
           mkdir -p "$smoke_dir/tea-mcp/node_modules/@futuretea"
           cp -R dist/npm/tea-mcp-linux-x64-gnu "$smoke_dir/tea-mcp/node_modules/@futuretea/tea-mcp-linux-x64-gnu"
           version_out="$(node "$smoke_dir/tea-mcp/bin/tea-mcp.js" --version)"
-          echo "npm launcher --version: $version_out"
+          echo "npm launcher tea-mcp --version: $version_out"
           if [[ "$version_out" != *"tea-mcp ${VERSION}"* ]]; then
-            echo "Error: unexpected npm launcher --version output: $version_out" >&2
+            echo "Error: unexpected npm launcher tea-mcp --version output: $version_out" >&2
             exit 1
           fi
           skill_out="$(node "$smoke_dir/tea-mcp/bin/tea-mcp.js" help --skill)"
@@ -406,7 +457,22 @@ jobs:
             exit 1
           fi
 
-      - name: Publish platform packages then @futuretea/tea-mcp
+          cp -R dist/npm/tea-mcp-cred-obot "$smoke_dir/tea-mcp-cred-obot"
+          mkdir -p "$smoke_dir/tea-mcp-cred-obot/node_modules/@futuretea"
+          cp -R dist/npm/tea-mcp-cred-obot-linux-x64-gnu "$smoke_dir/tea-mcp-cred-obot/node_modules/@futuretea/tea-mcp-cred-obot-linux-x64-gnu"
+          obot_version_out="$(node "$smoke_dir/tea-mcp-cred-obot/bin/tea-mcp-cred-obot.js" --version)"
+          echo "npm launcher tea-mcp-cred-obot --version: $obot_version_out"
+          if [[ "$obot_version_out" != *"tea-mcp-cred-obot ${VERSION}"* ]]; then
+            echo "Error: unexpected npm launcher tea-mcp-cred-obot --version output: $obot_version_out" >&2
+            exit 1
+          fi
+          obot_help_out="$(node "$smoke_dir/tea-mcp-cred-obot/bin/tea-mcp-cred-obot.js" --help)"
+          if [[ -z "$obot_help_out" ]]; then
+            echo "Error: npm launcher 'tea-mcp-cred-obot --help' returned empty output" >&2
+            exit 1
+          fi
+
+      - name: Publish platform packages then wrapper packages
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
@@ -416,7 +482,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$NODE_AUTH_TOKEN" ]]; then
-            echo "Error: NPM_TOKEN secret is not configured; cannot publish @futuretea/tea-mcp." >&2
+            echo "Error: NPM_TOKEN secret is not configured; cannot publish npm packages." >&2
             exit 1
           fi
           publish_args=(--access public)
@@ -431,12 +497,17 @@ jobs:
             dist/npm/tea-mcp-darwin-x64 \
             dist/npm/tea-mcp-linux-x64-gnu \
             dist/npm/tea-mcp-linux-arm64-gnu \
-            dist/npm/tea-mcp-win32-x64-msvc; do
+            dist/npm/tea-mcp-win32-x64-msvc \
+            dist/npm/tea-mcp \
+            dist/npm/tea-mcp-cred-obot-darwin-arm64 \
+            dist/npm/tea-mcp-cred-obot-darwin-x64 \
+            dist/npm/tea-mcp-cred-obot-linux-x64-gnu \
+            dist/npm/tea-mcp-cred-obot-linux-arm64-gnu \
+            dist/npm/tea-mcp-cred-obot-win32-x64-msvc \
+            dist/npm/tea-mcp-cred-obot; do
             echo "Publishing $dir ..."
             (cd "$dir" && npm publish "${publish_args[@]}")
           done
-          echo "Publishing dist/npm/tea-mcp ..."
-          (cd dist/npm/tea-mcp && npm publish "${publish_args[@]}")
 
   publish-homebrew:
     name: Trigger Homebrew Tap Sync
@@ -446,7 +517,7 @@ jobs:
     timeout-minutes: 10
     permissions: {}
     steps:
-      - name: Dispatch release-published event to futuretea/homebrew-tap
+      - name: Dispatch release-published events to futuretea/homebrew-tap
         shell: bash
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -457,11 +528,13 @@ jobs:
             echo "::warning::HOMEBREW_TAP_TOKEN is not configured; futuretea/homebrew-tap will sync on schedule or manual workflow_dispatch."
             exit 0
           fi
-          payload="$(jq -n --arg formula "tea-mcp" --arg tag "$RELEASE_TAG" \
-            '{event_type: "release-published", client_payload: {formula: $formula, tag: $tag}}')"
-          curl --fail-with-body -sS -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/futuretea/homebrew-tap/dispatches" \
-            -d "$payload"
+          for formula in tea-mcp tea-mcp-cred-obot; do
+            payload="$(jq -n --arg formula "$formula" --arg tag "$RELEASE_TAG" \
+              '{event_type: "release-published", client_payload: {formula: $formula, tag: $tag}}')"
+            curl --fail-with-body -sS -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/futuretea/homebrew-tap/dispatches" \
+              -d "$payload"
+          done

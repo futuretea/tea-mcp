@@ -74,6 +74,23 @@ cargo install --git https://github.com/futuretea/tea-mcp
 cargo build --release
 ```
 
+### Standalone Credential Provider Plugins
+
+Install the standalone Obot device-code plugin ([`plugins/tea-mcp-cred-obot`](plugins/tea-mcp-cred-obot)) with a single command:
+
+```bash
+# Homebrew (macOS & Linux)
+brew install futuretea/tap/tea-mcp-cred-obot
+
+# npm (prebuilt binaries, zero postinstall)
+npm install -g @futuretea/tea-mcp-cred-obot
+
+# Or build from source
+cargo install --git https://github.com/futuretea/tea-mcp tea-mcp-cred-obot
+```
+
+Prebuilt `tea-mcp-cred-obot-<tag>-<target>.tar.gz` / `.zip` archives are also attached to every [GitHub Release](https://github.com/futuretea/tea-mcp/releases) and covered by `SHA256SUMS.txt`.
+
 ### AI Agent Skill
 
 Install the bundled skill ([skills/tea-mcp/SKILL.md](skills/tea-mcp/SKILL.md)) so coding agents automatically follow `tea-mcp`'s progressive discovery, typed argument, and non-replay rules:

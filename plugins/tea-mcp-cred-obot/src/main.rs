@@ -38,8 +38,41 @@ fn read_stdin_request() -> Result<CredentialRequest, String> {
     Ok(req)
 }
 
+fn maybe_handle_cli_meta_flags() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    let Some(first) = args.next() else {
+        return false;
+    };
+    if args.next().is_some() {
+        return false;
+    }
+    match first.to_str() {
+        Some("--version" | "-V") => {
+            println!("tea-mcp-cred-obot {}", env!("CARGO_PKG_VERSION"));
+            true
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "tea-mcp-cred-obot {} — Standalone Obot device-code credential provider plugin ({API_VERSION})\n\n\
+                 Usage:\n  \
+                   tea-mcp auth provider add obot --command tea-mcp-cred-obot\n  \
+                   tea-mcp registry add obot https://obot.example.com --provider obot\n  \
+                   tea-mcp auth login https://obot.example.com/v0.1/servers --grant exec --provider obot\n\n\
+                 When invoked without flags, reads a `{API_VERSION}` CredentialRequest JSON from stdin\n\
+                 and writes a CredentialResponse JSON to stdout.",
+                env!("CARGO_PKG_VERSION")
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    if maybe_handle_cli_meta_flags() {
+        return;
+    }
     let req = match read_stdin_request() {
         Ok(r) => r,
         Err(msg) => {
