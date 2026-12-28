@@ -80,6 +80,14 @@ impl AppPaths {
         self.home.join("registries.lock")
     }
 
+    pub fn providers_file(&self) -> PathBuf {
+        self.home.join("credential-providers.json")
+    }
+
+    pub fn providers_lock_file(&self) -> PathBuf {
+        self.home.join("credential-providers.lock")
+    }
+
     pub fn encrypted_credentials_file(&self) -> PathBuf {
         self.home.join("credentials.enc")
     }

@@ -3075,6 +3075,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "directories",
+ "futures",
  "futures-executor",
  "hex",
  "http",
@@ -3093,6 +3094,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sse-stream",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -3104,6 +3106,19 @@ dependencies = [
  "uuid",
  "widestring",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tea-mcp-cred-obot"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "open",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]

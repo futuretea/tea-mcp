@@ -4,6 +4,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::auth::load_registered_provider;
 use crate::cli::{RegistryAction, RegistryAddArgs, RegistryShowArgs};
 use crate::config::LoadedTarget;
 use crate::error::{AppError, ExitStatus, RedactedSecret};
@@ -27,6 +28,7 @@ const REGISTRY_RECORD_FIELDS: &[&str] = &[
     "name",
     "baseUrl",
     "profile",
+    "credentialProvider",
     "insecure",
     "createdAt",
     "updatedAt",
@@ -79,6 +81,7 @@ pub fn record_to_json(rec: &RegistryRecord, is_tty: bool) -> Value {
         "name": rec.name,
         "baseUrl": rec.base_url,
         "profile": rec.profile,
+        "credentialProvider": rec.credential_provider,
         "insecure": rec.insecure,
         "createdAt": format_timestamp(rec.created_at, is_tty),
         "updatedAt": format_timestamp(rec.updated_at, is_tty),
@@ -134,6 +137,11 @@ pub(super) fn resolve_named_registry_only(
             profile,
             explicit_profile,
             no_profile,
+            credential_provider: if no_profile {
+                None
+            } else {
+                rec.credential_provider.clone()
+            },
             insecure: ctx.insecure || rec.insecure,
             timeout: ctx.timeout,
         },
@@ -168,6 +176,7 @@ pub(super) fn resolve_registry_source(
                 profile,
                 explicit_profile: !no_profile && cli_profile.is_some(),
                 no_profile,
+                credential_provider: None,
                 insecure: ctx.insecure,
                 timeout: ctx.timeout,
             },
@@ -193,6 +202,13 @@ fn run_add(ctx: &CommandContext, args: RegistryAddArgs) -> Result<(), AppError> 
         .profile
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty());
+    let credential_provider = args
+        .provider
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    if let Some(provider_name) = &credential_provider {
+        load_registered_provider(&ctx.paths, provider_name)?;
+    }
 
     let now = Utc::now();
     let store = RegistryStore::new(ctx.paths.clone());
@@ -206,6 +222,7 @@ fn run_add(ctx: &CommandContext, args: RegistryAddArgs) -> Result<(), AppError> 
             name: name.clone(),
             base_url: base_url.clone(),
             profile: profile.clone(),
+            credential_provider: credential_provider.clone(),
             insecure,
             created_at,
             updated_at: now,
@@ -242,8 +259,16 @@ fn run_list(ctx: &CommandContext) -> Result<(), AppError> {
     } else {
         for r in cfg.registries.values() {
             let profile = r.profile.as_deref().unwrap_or("default");
+            let provider = r
+                .credential_provider
+                .as_deref()
+                .map(|p| format!(", provider `{p}`"))
+                .unwrap_or_default();
             let tls = if r.insecure { " [insecure]" } else { "" };
-            println!("{} -> {} (profile `{}`){tls}", r.name, r.base_url, profile);
+            println!(
+                "{} -> {} (profile `{}`{provider}){tls}",
+                r.name, r.base_url, profile
+            );
         }
     }
     Ok(())

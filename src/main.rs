@@ -18,7 +18,7 @@ fn run(cli: Cli) -> Result<ExitCode, AppError> {
             action: SessionAction::Logs(args),
         }) => !args.follow,
         Some(Command::Auth {
-            action: AuthAction::List | AuthAction::Status { .. } | AuthAction::Logout { .. },
+            action: AuthAction::List | AuthAction::Status { .. } | AuthAction::Provider { .. },
         }) => true,
         Some(Command::Registry {
             action: RegistryAction::Add(_) | RegistryAction::List | RegistryAction::Remove { .. },

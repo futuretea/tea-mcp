@@ -196,6 +196,7 @@ async fn connect_single_target(
         env: env_map,
         profile: resolved_profile,
         profile_server_url,
+        credential_provider: None,
         insecure: effective_insecure,
         timeout_secs: ctx.timeout.as_secs().max(5),
         proxy_bind: normalized_proxy.map(str::to_string),

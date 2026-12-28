@@ -211,7 +211,7 @@ pub struct SessionConnectArgs {
 
 #[derive(Debug, clap::Args)]
 #[command(
-    after_help = "JSON FIELDS\n  name, status, protocolVersion, profile, authGrant, authServerUrl, authOriginFallback, metadata"
+    after_help = "JSON FIELDS\n  name, status, protocolVersion, profile, authGrant, authProvider, authServerUrl, authOriginFallback, metadata"
 )]
 pub struct SessionEnsureArgs {
     #[arg(long = "from-stdin")]
@@ -249,12 +249,51 @@ pub enum AuthAction {
         #[arg(long = "profile", default_value = "default")]
         profile: String,
     },
+    /// Manage external credential provider plugins
+    Provider {
+        #[command(subcommand)]
+        action: AuthProviderAction,
+    },
     /// Remove a saved authentication profile and its credentials
     Logout {
         server: String,
         #[arg(long = "profile", default_value = "default")]
         profile: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthProviderAction {
+    /// Register or update an external exec credential provider plugin
+    Add(AuthProviderAddArgs),
+    /// List configured external credential providers
+    #[command(alias = "ls")]
+    List,
+    /// Show details for a single configured credential provider
+    Show { name: String },
+    /// Remove a configured external credential provider
+    #[command(alias = "rm")]
+    Remove { name: String },
+}
+
+#[derive(Debug, clap::Args)]
+#[command(
+    after_help = "JSON FIELDS\n  name, command, args, env, config, timeoutSecs, loginTimeoutSecs, createdAt, updatedAt"
+)]
+pub struct AuthProviderAddArgs {
+    pub name: String,
+    #[arg(long = "command")]
+    pub command: String,
+    #[arg(long = "arg")]
+    pub args: Vec<String>,
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+    #[arg(long = "config-json")]
+    pub config_json: Option<String>,
+    #[arg(long = "get-timeout", default_value_t = 30)]
+    pub timeout_secs: u64,
+    #[arg(long = "login-timeout", default_value_t = 300)]
+    pub login_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -265,11 +304,13 @@ pub enum AuthGrant {
     ClientCredentials,
     #[value(name = "bearer")]
     Bearer,
+    #[value(name = "exec")]
+    Exec,
 }
 
 #[derive(Debug, clap::Args)]
 #[command(
-    after_help = "JSON FIELDS\n  profile, serverUrl, issuer, grant, scopes, expiresAt, storeBackend"
+    after_help = "JSON FIELDS\n  profile, serverUrl, issuer, grant, provider, account, scopes, expiresAt, storeBackend"
 )]
 pub struct AuthLoginArgs {
     pub server: String,
@@ -277,6 +318,8 @@ pub struct AuthLoginArgs {
     pub profile: String,
     #[arg(long = "grant", value_enum, default_value_t = AuthGrant::AuthorizationCode)]
     pub grant: AuthGrant,
+    #[arg(long = "provider")]
+    pub provider: Option<String>,
     #[arg(long = "token-stdin")]
     pub token_stdin: bool,
     #[arg(long = "scope")]
@@ -423,12 +466,16 @@ pub enum RegistryAction {
 }
 
 #[derive(Debug, clap::Args)]
-#[command(after_help = "JSON FIELDS\n  name, baseUrl, profile, insecure, createdAt, updatedAt")]
+#[command(
+    after_help = "JSON FIELDS\n  name, baseUrl, profile, credentialProvider, insecure, createdAt, updatedAt"
+)]
 pub struct RegistryAddArgs {
     pub name: String,
     pub url: String,
     #[arg(long = "profile")]
     pub profile: Option<String>,
+    #[arg(long = "provider")]
+    pub provider: Option<String>,
     #[arg(long = "insecure")]
     pub insecure: bool,
 }
@@ -467,7 +514,7 @@ pub struct RegistryShowArgs {
 
 #[derive(Debug, clap::Args)]
 #[command(
-    after_help = "JSON FIELDS\n  dryRun, removedBridges, removedSessions, removedProfiles, removedLogs, removedRegistries"
+    after_help = "JSON FIELDS\n  dryRun, removedBridges, removedSessions, removedProfiles, removedLogs, removedRegistries, removedProviders"
 )]
 pub struct CleanArgs {
     #[arg(long = "sessions")]
@@ -478,6 +525,8 @@ pub struct CleanArgs {
     pub logs: bool,
     #[arg(long = "registries")]
     pub registries: bool,
+    #[arg(long = "providers")]
+    pub providers: bool,
     #[arg(long = "all")]
     pub all: bool,
     #[arg(long = "dry-run")]

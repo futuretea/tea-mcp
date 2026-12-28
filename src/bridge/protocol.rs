@@ -28,6 +28,8 @@ pub struct BridgeBootstrapFrame {
     pub env: HashMap<String, RedactedSecret>,
     pub profile: Option<String>,
     pub profile_server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_provider: Option<String>,
     pub insecure: bool,
     pub timeout_secs: u64,
     pub proxy_bind: Option<String>,

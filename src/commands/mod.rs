@@ -1,4 +1,5 @@
 pub mod auth;
+mod auth_provider;
 pub mod clean;
 pub mod misc;
 pub mod prompt;

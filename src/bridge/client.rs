@@ -476,6 +476,7 @@ async fn respawn_bridge(
             crate::storage::sessions::SessionTargetSpec::Http { url } => Some(url.clone()),
             _ => None,
         },
+        credential_provider: rec.credential_provider.clone(),
         insecure: rec.insecure,
         timeout_secs: timeout.as_secs().max(5),
         proxy_bind: rec.proxy_bind.clone(),

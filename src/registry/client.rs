@@ -1,14 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use http::StatusCode;
+use http::header::{HeaderName, HeaderValue};
 use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT, WWW_AUTHENTICATE};
 use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::auth::{
-    ResolvedRuntimeAuth, build_runtime_auth, is_local_credential_store_error,
+    ExecCredentialRuntime, ResolvedRuntimeAuth, build_runtime_auth, canonical_profile_key,
+    exec_needs_auth_error, is_local_credential_store_error, load_registered_provider,
     resolve_profile_target,
 };
 use crate::cli::args::CredentialStoreChoice;
@@ -32,6 +34,7 @@ pub struct RegistryClientConfig {
     pub profile: Option<String>,
     pub explicit_profile: bool,
     pub no_profile: bool,
+    pub credential_provider: Option<String>,
     pub insecure: bool,
     pub timeout: Duration,
 }
@@ -154,7 +157,33 @@ impl RegistryClient {
         let servers_url = registry_servers_url(&self.cfg.base_url);
         let profiles = SessionStore::new(self.paths.clone()).load_profiles()?;
         let matched = resolve_profile_target(&servers_url, profile_name, &profiles)?;
-        if matched.is_none() {
+        if let Some(provider_name) = &self.cfg.credential_provider {
+            let matches_stored_exec = matched.as_ref().is_some_and(|m| {
+                m.grant == crate::auth::GRANT_EXEC
+                    && m.provider.as_deref() == Some(provider_name.as_str())
+            });
+            if !matches_stored_exec {
+                let provider = load_registered_provider(&self.paths, provider_name)?;
+                let backend: Arc<dyn CredentialBackend> = Arc::from(build_credential_backend(
+                    self.paths.clone(),
+                    &self.store_choice,
+                ));
+                let profile_key = canonical_profile_key(&servers_url, profile_name)?;
+                let runtime = Arc::new(ExecCredentialRuntime::new(
+                    self.paths.clone(),
+                    backend,
+                    provider,
+                    profile_key,
+                    servers_url,
+                    profile_name.to_string(),
+                    vec![],
+                    self.cfg.insecure,
+                    false,
+                    None,
+                ));
+                return Ok(Some(ResolvedRuntimeAuth::Exec(runtime)));
+            }
+        } else if matched.is_none() {
             if self.cfg.explicit_profile {
                 return Err(needs_auth_error(
                     &self.cfg.base_url,
@@ -188,16 +217,30 @@ impl RegistryClient {
         Ok(resolved)
     }
 
-    async fn resolve_request_token(
+    async fn resolve_request_headers(
         &self,
         auth: Option<&ResolvedRuntimeAuth>,
-    ) -> Result<Option<RedactedSecret>, AppError> {
+    ) -> Result<BTreeMap<String, RedactedSecret>, AppError> {
         let profile_name = self.cfg.profile.as_deref().unwrap_or("default");
         match auth {
-            None => Ok(None),
-            Some(ResolvedRuntimeAuth::Bearer(tok)) => Ok(Some(tok.clone())),
+            None => Ok(BTreeMap::new()),
+            Some(ResolvedRuntimeAuth::Bearer(tok)) => {
+                let mut map = BTreeMap::new();
+                map.insert(
+                    AUTHORIZATION.as_str().to_string(),
+                    RedactedSecret::new(format!("Bearer {}", tok.expose())),
+                );
+                Ok(map)
+            }
             Some(ResolvedRuntimeAuth::OAuth(mgr)) => match mgr.get_access_token().await {
-                Ok(tok) => Ok(Some(RedactedSecret::new(tok))),
+                Ok(tok) => {
+                    let mut map = BTreeMap::new();
+                    map.insert(
+                        AUTHORIZATION.as_str().to_string(),
+                        RedactedSecret::new(format!("Bearer {tok}")),
+                    );
+                    Ok(map)
+                }
                 Err(err) => {
                     let safe = redact_text(&err.to_string(), &[]);
                     if is_local_credential_store_error(&safe.to_ascii_lowercase()) {
@@ -214,29 +257,35 @@ impl RegistryClient {
                     }
                 }
             },
+            Some(ResolvedRuntimeAuth::Exec(exec_rt)) => exec_rt.resolve_headers().await,
         }
     }
 
-    async fn send_get_json<T: DeserializeOwned>(
+    async fn execute_get_with_headers(
         &self,
-        url: Url,
-        auth: Option<&ResolvedRuntimeAuth>,
-    ) -> Result<T, AppError> {
-        validate_registry_url_host(&url)?;
-        let token = self.resolve_request_token(auth).await?;
-        let secrets: Vec<&str> = token.as_ref().map(|t| vec![t.expose()]).unwrap_or_default();
-
+        url: &Url,
+        headers: &BTreeMap<String, RedactedSecret>,
+    ) -> Result<(StatusCode, Option<String>, Vec<u8>, Vec<String>), AppError> {
+        let mut secrets = Vec::new();
         let mut req = self
             .http
             .get(url.clone())
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, format!("tea-mcp/{}", env!("CARGO_PKG_VERSION")));
-        if let Some(tok) = &token {
-            req = req.header(AUTHORIZATION, format!("Bearer {}", tok.expose()));
+        for (k, v) in headers {
+            crate::error::push_header_secret_variants(&mut secrets, k, v.expose());
+            let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+                AppError::auth(format!("Invalid auth header name `{k}`: {e}"), None)
+            })?;
+            let val = HeaderValue::from_str(v.expose()).map_err(|e| {
+                AppError::auth(format!("Invalid auth header value for `{k}`: {e}"), None)
+            })?;
+            req = req.header(name, val);
         }
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
 
         let mut resp = req.send().await.map_err(|e| {
-            let safe = redact_text(&e.to_string(), &secrets);
+            let safe = redact_text(&e.to_string(), &secret_refs);
             let category = if e.is_timeout() {
                 "timeout"
             } else {
@@ -259,13 +308,67 @@ impl RegistryClient {
             .get(WWW_AUTHENTICATE)
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
-        let body = read_bounded_body(&mut resp, MAX_REGISTRY_RESPONSE_BYTES, &secrets).await?;
+        let body = read_bounded_body(&mut resp, MAX_REGISTRY_RESPONSE_BYTES, &secret_refs).await?;
+        Ok((status, www_auth, body, secrets))
+    }
+
+    async fn send_get_json<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        auth: Option<&ResolvedRuntimeAuth>,
+    ) -> Result<T, AppError> {
+        validate_registry_url_host(&url)?;
+        let headers = self.resolve_request_headers(auth).await?;
+        let (mut status, mut www_auth, mut body, mut secrets) =
+            self.execute_get_with_headers(&url, &headers).await?;
+
+        if status == StatusCode::UNAUTHORIZED
+            && let Some(ResolvedRuntimeAuth::Exec(exec_rt)) = auth
+        {
+            let profile_name = self.cfg.profile.as_deref().unwrap_or("default");
+            let servers_url = registry_servers_url(&self.cfg.base_url);
+            match exec_rt.invalidate_and_refresh_on_unauthorized().await? {
+                Some(fresh_headers) => {
+                    let retry = self.execute_get_with_headers(&url, &fresh_headers).await?;
+                    status = retry.0;
+                    www_auth = retry.1;
+                    body = retry.2;
+                    secrets = retry.3;
+                    if status == StatusCode::UNAUTHORIZED {
+                        exec_rt.invalidate().await;
+                        return Err(exec_needs_auth_error(
+                            &servers_url,
+                            profile_name,
+                            exec_rt.provider_name(),
+                            Some(&format!(
+                                "MCP Registry `{servers_url}` rejected credentials from provider `{}` (HTTP 401).",
+                                exec_rt.provider_name()
+                            )),
+                            None,
+                        ));
+                    }
+                }
+                None => {
+                    return Err(exec_needs_auth_error(
+                        &servers_url,
+                        profile_name,
+                        exec_rt.provider_name(),
+                        Some(&format!(
+                            "MCP Registry `{servers_url}` requires authentication via provider `{}`.",
+                            exec_rt.provider_name()
+                        )),
+                        None,
+                    ));
+                }
+            }
+        }
 
         if !status.is_success() {
+            let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
             return Err(map_registry_http_error(
                 status,
                 &body,
-                &secrets,
+                &secret_refs,
                 &self.cfg.base_url,
                 self.cfg.profile.as_deref(),
                 www_auth.as_deref(),
@@ -400,8 +503,9 @@ fn map_registry_http_error(
             ),
         ),
         other => {
-            let preview = String::from_utf8_lossy(&body[..body.len().min(MAX_ERROR_BODY_PREVIEW)]);
-            let safe = redact_text(preview.trim(), secrets);
+            let full = String::from_utf8_lossy(body);
+            let redacted = redact_text(full.trim(), secrets);
+            let safe: String = redacted.chars().take(MAX_ERROR_BODY_PREVIEW).collect();
             let msg = if safe.is_empty() {
                 format!("Registry returned HTTP {other}.")
             } else {
@@ -409,5 +513,41 @@ fn map_registry_http_error(
             };
             AppError::server(msg, None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_error_redacts_raw_bearer_token_straddling_preview_boundary() {
+        let raw_token = "ok1-raw-registry-secret-token-abcdef123456";
+        let mut secrets = Vec::new();
+        crate::error::push_header_secret_variants(
+            &mut secrets,
+            "authorization",
+            &format!("Bearer {raw_token}"),
+        );
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        // Place the raw token (without "Bearer " prefix) directly across byte 512.
+        let mut body = "x".repeat(MAX_ERROR_BODY_PREVIEW - 10);
+        body.push_str(raw_token);
+        body.push_str(" trailing");
+
+        let err = map_registry_http_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            body.as_bytes(),
+            &secret_refs,
+            "https://reg.example.com",
+            None,
+            None,
+        );
+        assert!(
+            !err.message.contains("ok1-raw-registry"),
+            "leaked raw token prefix: {}",
+            err.message
+        );
+        assert!(err.message.contains("[REDACTED]"));
     }
 }

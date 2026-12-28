@@ -20,7 +20,12 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::error::{AppError, redact_text};
+pub use crate::error::{
+    push_env_secret_variants, push_header_secret_variants, push_secret_variants,
+    register_secret_in_sink,
+};
 
+use super::exec_client::ExecAuthHttpClient;
 use super::{
     McpConnectOptions, McpConnectOutcome, McpNotification, McpTransportTarget, RmcpClient,
     TeaClientHandler,
@@ -75,12 +80,6 @@ where
     }
 }
 
-pub fn register_secret_in_sink(sink: &std::sync::RwLock<Vec<String>>, raw: &str) {
-    let mut variants = Vec::new();
-    push_secret_variants(&mut variants, raw);
-    push_variants_into_sink(sink, variants);
-}
-
 fn push_variants_into_sink(sink: &std::sync::RwLock<Vec<String>>, variants: Vec<String>) {
     if variants.is_empty() {
         return;
@@ -106,20 +105,16 @@ fn register_env_secret_in_sink(sink: &std::sync::RwLock<Vec<String>>, name: &str
     push_variants_into_sink(sink, variants);
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn connect_http_target(
+fn build_http_client_and_config(
     url: String,
-    headers: HashMap<String, crate::error::RedactedSecret>,
+    headers: &HashMap<String, crate::error::RedactedSecret>,
     timeout: Duration,
     insecure: bool,
-    auth_manager: Option<rmcp::transport::auth::AuthorizationManager>,
-    profile_hint: Option<&str>,
     known_secrets: &std::sync::RwLock<Vec<String>>,
-    notify_tx: &mpsc::Sender<McpNotification>,
     warnings: &mut Vec<String>,
-) -> Result<RunningService<RoleClient, TeaClientHandler>, AppError> {
+) -> Result<(reqwest::Client, StreamableHttpClientTransportConfig), AppError> {
     let mut custom_headers = HashMap::new();
-    for (k, v) in &headers {
+    for (k, v) in headers {
         register_header_secret_in_sink(known_secrets, k, v.expose());
         let name = HeaderName::from_bytes(k.as_bytes())
             .map_err(|e| AppError::usage(format!("Invalid HTTP header name `{k}`: {e}"), None))?;
@@ -149,10 +144,28 @@ async fn connect_http_target(
     let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(url);
     transport_cfg.custom_headers = custom_headers;
     transport_cfg.reinit_on_expired_session = false;
+    Ok((http_client, transport_cfg))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_http_target(
+    url: String,
+    headers: HashMap<String, crate::error::RedactedSecret>,
+    timeout: Duration,
+    insecure: bool,
+    auth_manager: Option<rmcp::transport::auth::AuthorizationManager>,
+    exec_auth: Option<Arc<crate::auth::ExecCredentialRuntime>>,
+    profile_hint: Option<&str>,
+    known_secrets: &Arc<std::sync::RwLock<Vec<String>>>,
+    notify_tx: &mpsc::Sender<McpNotification>,
+    warnings: &mut Vec<String>,
+) -> Result<RunningService<RoleClient, TeaClientHandler>, AppError> {
+    let (http_client, transport_cfg) =
+        build_http_client_and_config(url, &headers, timeout, insecure, known_secrets, warnings)?;
 
     if let Some(mgr) = auth_manager {
         let auth_client = AuthClient::new(http_client, mgr);
-        connect_with_auto_fallback(
+        return connect_with_auto_fallback(
             || {
                 Ok(StreamableHttpClientTransport::with_client(
                     auth_client.clone(),
@@ -164,12 +177,14 @@ async fn connect_http_target(
             known_secrets,
             profile_hint,
         )
-        .await
-    } else {
-        connect_with_auto_fallback(
+        .await;
+    }
+    if let Some(runtime) = exec_auth {
+        let exec_client = ExecAuthHttpClient::new(http_client, runtime, Arc::clone(known_secrets));
+        return connect_with_auto_fallback(
             || {
                 Ok(StreamableHttpClientTransport::with_client(
-                    http_client.clone(),
+                    exec_client.clone(),
                     transport_cfg.clone(),
                 ))
             },
@@ -178,8 +193,21 @@ async fn connect_http_target(
             known_secrets,
             profile_hint,
         )
-        .await
+        .await;
     }
+    connect_with_auto_fallback(
+        || {
+            Ok(StreamableHttpClientTransport::with_client(
+                http_client.clone(),
+                transport_cfg.clone(),
+            ))
+        },
+        notify_tx,
+        timeout,
+        known_secrets,
+        profile_hint,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,6 +289,7 @@ pub async fn connect_rmcp(
                 options.timeout,
                 options.insecure,
                 options.auth_manager,
+                options.exec_auth,
                 options.profile_hint.as_deref(),
                 &known_secrets,
                 &notify_tx,
@@ -323,88 +352,6 @@ fn should_fallback_to_legacy_init(err: &ClientInitializeError) -> bool {
     }
 }
 
-/// Minimum character count for raw literal substring redaction so short flags
-/// (`"1"`, `"0"`, `"true"`, `"false"`, `"info"`, `"debug"`, `"8080"`) never corrupt
-/// arbitrary paths, numbers, or tool outputs with `[REDACTED]`.
-const MIN_SECRET_LITERAL_LEN: usize = 6;
-
-fn is_non_secret_header_name(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "accept"
-            | "accept-charset"
-            | "accept-encoding"
-            | "accept-language"
-            | "cache-control"
-            | "content-language"
-            | "content-type"
-            | "origin"
-            | "pragma"
-            | "user-agent"
-    )
-}
-
-fn is_non_secret_env_name(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_uppercase().as_str(),
-        "PATH"
-            | "HOME"
-            | "USERPROFILE"
-            | "USER"
-            | "USERNAME"
-            | "LOGNAME"
-            | "SHELL"
-            | "PWD"
-            | "OLDPWD"
-            | "TMPDIR"
-            | "TEMP"
-            | "TMP"
-            | "TERM"
-            | "COLORTERM"
-            | "NO_COLOR"
-            | "FORCE_COLOR"
-            | "LANG"
-            | "LANGUAGE"
-            | "LC_ALL"
-            | "LC_CTYPE"
-            | "TZ"
-            | "NODE_ENV"
-            | "RUST_LOG"
-            | "RUST_BACKTRACE"
-            | "LOG_LEVEL"
-            | "DEBUG"
-            | "CI"
-    )
-}
-
-pub fn push_secret_variants(out: &mut Vec<String>, raw: &str) {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() < MIN_SECRET_LITERAL_LEN {
-        return;
-    }
-    out.push(trimmed.to_string());
-    for prefix in ["Bearer ", "bearer ", "Basic ", "basic ", "Token ", "token "] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            let tok = rest.trim();
-            if tok.chars().count() >= MIN_SECRET_LITERAL_LEN {
-                out.push(tok.to_string());
-            }
-        }
-    }
-}
-
-pub fn push_header_secret_variants(out: &mut Vec<String>, name: &str, raw: &str) {
-    if !is_non_secret_header_name(name) {
-        push_secret_variants(out, raw);
-    }
-}
-
-pub fn push_env_secret_variants(out: &mut Vec<String>, name: &str, raw: &str) {
-    if !is_non_secret_env_name(name) {
-        push_secret_variants(out, raw);
-    }
-}
-
 pub(crate) fn timeout_err(op: &str, non_idempotent: bool) -> AppError {
     let hint = if non_idempotent {
         "Non-idempotent call timed out and was NOT replayed. Inspect server state before retrying."
@@ -428,7 +375,15 @@ fn map_init_err(
     map_error_string(&format!("{err}"), &secrets, profile_hint, false)
 }
 
-const AUTH_ERROR_MARKERS: &[&str] = &["unauthorized", "forbidden", "authrequired", "auth required"];
+const AUTH_ERROR_MARKERS: &[&str] = &[
+    "unauthorized",
+    "forbidden",
+    "authrequired",
+    "auth required",
+    "auth error",
+    "authorization failed",
+    "authentication required",
+];
 
 fn auth_status_code_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();

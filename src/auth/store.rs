@@ -1,5 +1,4 @@
-use crate::error::RedactedSecret;
-use crate::mcp::register_secret_in_sink;
+use crate::error::{RedactedSecret, register_secret_in_sink};
 use crate::paths::AppPaths;
 use crate::storage::acquire_exclusive_lock;
 use crate::storage::credentials::{CredentialBackend, auth_slot};

@@ -16,6 +16,8 @@ pub struct RegistryRecord {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_provider: Option<String>,
     #[serde(default)]
     pub insecure: bool,
     pub created_at: DateTime<Utc>,
@@ -239,6 +241,7 @@ mod tests {
                         name: "obot".into(),
                         base_url: "https://obot.example.com".into(),
                         profile: Some("default".into()),
+                        credential_provider: None,
                         insecure: false,
                         created_at: now,
                         updated_at: now,

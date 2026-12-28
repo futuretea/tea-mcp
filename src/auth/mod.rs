@@ -1,10 +1,24 @@
 pub mod bearer;
 mod callback;
+mod exec_login;
+pub mod exec_protocol;
+pub mod exec_provider;
+mod exec_spawn;
+mod runtime;
 pub mod store;
 
 pub use bearer::{
-    GRANT_BEARER, ResolvedProfileTarget, is_local_credential_store_error, origin_root_profile_key,
-    resolve_profile_target,
+    GRANT_BEARER, ResolvedProfileTarget, canonical_profile_key, is_local_credential_store_error,
+    origin_root_profile_key, resolve_profile_target,
+};
+pub use callback::{is_loopback_host, validate_authorization_url};
+pub use exec_login::{run_exec_login, run_exec_logout};
+pub use exec_provider::{
+    ExecCredentialRuntime, GRANT_EXEC, exec_needs_auth_error, load_registered_provider,
+};
+use runtime::new_auth_manager;
+pub use runtime::{
+    ResolvedRuntimeAuth, build_runtime_auth, build_runtime_auth_manager, map_http_needs_auth,
 };
 
 #[cfg(test)]
@@ -18,7 +32,6 @@ use crate::error::{AppError, RedactedSecret, redact_text};
 use crate::paths::AppPaths;
 use crate::storage::credentials::CredentialBackend;
 use crate::storage::sessions::{AuthProfileMeta, SessionStore};
-pub use callback::is_loopback_host;
 use chrono::{Duration, Utc};
 use rmcp::transport::auth::{
     AuthorizationManager, AuthorizationMetadata, AuthorizationRequest, AuthorizationSession,
@@ -28,16 +41,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use url::Url;
 
-/// Canonical profile key binding a profile strictly to `(origin + path, profile_name)`.
-pub fn canonical_profile_key(server_url: &str, profile: &str) -> Result<String, AppError> {
-    let normalized = normalize_server_url(server_url)?;
-    let url =
-        Url::parse(&normalized).map_err(|e| AppError::usage(format!("Invalid URL: {e}"), None))?;
-    let origin = url.origin().ascii_serialization();
-    let path = url.path().trim_end_matches('/');
-    Ok(format!("{origin}{path}#{profile}"))
-}
-
+/// Parse a JWT signing algorithm identifier.
 fn parse_jwt_alg(raw: &str) -> Result<JwtSigningAlgorithm, AppError> {
     match raw.to_ascii_uppercase().as_str() {
         "RS256" => Ok(JwtSigningAlgorithm::RS256),
@@ -58,55 +62,6 @@ fn extract_expires_at(
     let val = serde_json::to_value(token).ok()?;
     let secs = val.get("expires_in").and_then(|v| v.as_i64())?;
     Some(Utc::now() + Duration::seconds(secs))
-}
-
-pub fn validate_authorization_url(raw: &str, allow_loopback_http: bool) -> Result<Url, AppError> {
-    let parsed = Url::parse(raw).map_err(|e| {
-        AppError::auth(
-            format!("Authorization server returned malformed authorization URL: {e}"),
-            None,
-        )
-    })?;
-    match parsed.scheme() {
-        "https" => Ok(parsed),
-        "http" if allow_loopback_http && parsed.host_str().is_some_and(is_loopback_host) => {
-            Ok(parsed)
-        }
-        other => Err(AppError::auth(
-            format!("Refusing to open OAuth authorization URL with disallowed scheme `{other}`."),
-            Some(
-                "Authorization endpoints must use `https://` (or loopback `http://` in local dev)."
-                    .into(),
-            ),
-        )),
-    }
-}
-
-async fn new_auth_manager(
-    server_url: &str,
-    insecure: bool,
-) -> Result<AuthorizationManager, AppError> {
-    let mut mgr = AuthorizationManager::new_allowing_private_addresses(server_url)
-        .await
-        .map_err(|e| AppError::auth(format!("Failed to initialize OAuth manager: {e}"), None))?;
-
-    if insecure {
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| {
-                AppError::network(
-                    "tls",
-                    format!("Failed to build HTTP client: {e}"),
-                    false,
-                    None,
-                )
-            })?;
-        mgr.with_client(client)
-            .map_err(|e| AppError::auth(format!("Failed to configure HTTP client: {e}"), None))?;
-    }
-    Ok(mgr)
 }
 
 fn redact_with_client_secret(raw: String, client_secret: Option<&RedactedSecret>) -> String {
@@ -370,11 +325,6 @@ pub struct AuthLoginSecrets {
     pub bearer_token: Option<RedactedSecret>,
 }
 
-pub enum ResolvedRuntimeAuth {
-    OAuth(Box<AuthorizationManager>),
-    Bearer(RedactedSecret),
-}
-
 async fn run_bearer_login(
     args: &AuthLoginArgs,
     server_url: String,
@@ -397,6 +347,8 @@ async fn run_bearer_login(
         server_url,
         issuer: None,
         grant: GRANT_BEARER.to_string(),
+        provider: None,
+        account: None,
         scopes: vec![],
         expires_at: None,
         store_backend: backend.backend_name().to_string(),
@@ -450,7 +402,7 @@ async fn run_oauth_login(
         AuthGrant::AuthorizationCode => {
             run_authorization_code_grant(args, &server_url, &scopes, client_secret, manager).await?
         }
-        AuthGrant::Bearer => unreachable!(),
+        AuthGrant::Bearer | AuthGrant::Exec => unreachable!(),
     };
 
     let meta = AuthProfileMeta {
@@ -459,6 +411,8 @@ async fn run_oauth_login(
         server_url,
         issuer,
         grant: grant_label,
+        provider: None,
+        account: None,
         scopes,
         expires_at,
         store_backend: backend.backend_name().to_string(),
@@ -491,9 +445,33 @@ pub async fn run_auth_login(
             Some("In non-interactive / CI environments, use `--grant client-credentials --client-id <id> --client-secret-stdin` (or `--client-key <pem>`), or `--token-stdin --grant bearer`.".into()),
         ));
     }
+    if args.grant == AuthGrant::Exec && !prompt_gate.allow_mediated_interactive(args.progress_jsonl)
+    {
+        return Err(AppError::usage(
+            "`auth login --grant exec` requires an interactive TTY (or `--progress-jsonl` mediated mode).",
+            Some(
+                "Run interactively in a terminal or pass `--progress-jsonl` from a host TUI."
+                    .into(),
+            ),
+        ));
+    }
 
     let server_url = normalize_server_url(&args.server)?;
     let profile_key = canonical_profile_key(&server_url, &args.profile)?;
+
+    if args.grant == AuthGrant::Exec {
+        return run_exec_login(
+            args,
+            server_url,
+            profile_key,
+            paths,
+            backend,
+            sessions,
+            insecure,
+        )
+        .await;
+    }
+
     probe_credential_backend(&backend, &profile_key).await?;
 
     if args.grant == AuthGrant::Bearer {
@@ -519,63 +497,6 @@ pub async fn run_auth_login(
         insecure,
     )
     .await
-}
-
-pub async fn build_runtime_auth(
-    server_url: &str,
-    profile: &str,
-    paths: &AppPaths,
-    backend: Arc<dyn CredentialBackend>,
-    insecure: bool,
-    secret_sink: Option<Arc<std::sync::RwLock<Vec<String>>>>,
-) -> Result<Option<ResolvedRuntimeAuth>, AppError> {
-    let profiles = SessionStore::new(paths.clone()).load_profiles()?;
-    if let Some(target) = resolve_profile_target(server_url, profile, &profiles)? {
-        if target.grant == GRANT_BEARER {
-            return bearer::load_bearer_credential(&target.key, backend, secret_sink)
-                .await
-                .map(|opt| opt.map(ResolvedRuntimeAuth::Bearer));
-        }
-        return build_runtime_auth_manager(
-            &target.server_url,
-            &target.profile,
-            paths,
-            backend,
-            insecure,
-            secret_sink,
-        )
-        .await
-        .map(|opt| opt.map(|mgr| ResolvedRuntimeAuth::OAuth(Box::new(mgr))));
-    }
-    build_runtime_auth_manager(server_url, profile, paths, backend, insecure, secret_sink)
-        .await
-        .map(|opt| opt.map(|mgr| ResolvedRuntimeAuth::OAuth(Box::new(mgr))))
-}
-
-pub async fn build_runtime_auth_manager(
-    server_url: &str,
-    profile: &str,
-    paths: &AppPaths,
-    backend: Arc<dyn CredentialBackend>,
-    insecure: bool,
-    secret_sink: Option<Arc<std::sync::RwLock<Vec<String>>>>,
-) -> Result<Option<AuthorizationManager>, AppError> {
-    let profile_key = canonical_profile_key(server_url, profile)?;
-    let mut manager = new_auth_manager(server_url, insecure).await?;
-    let mut store = ProfileCredentialStore::new(&profile_key, paths.clone(), Arc::clone(&backend));
-    if let Some(sink) = secret_sink {
-        store = store.with_secret_sink(sink);
-    }
-    manager.set_credential_store(store);
-    let loaded = manager.initialize_from_store().await.map_err(|e| {
-        AppError::auth(
-            format!("Failed to load OAuth credentials for profile `{profile}`: {e}"),
-            Some(format!(
-                "Re-authenticate: `tea-mcp auth login {server_url} --profile {profile}`."
-            )),
-        )
-    })?;
-    if loaded { Ok(Some(manager)) } else { Ok(None) }
 }
 
 #[cfg(test)]

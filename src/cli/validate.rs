@@ -25,7 +25,32 @@ fn has_oauth_only_flags(args: &AuthLoginArgs) -> bool {
     .any(|flag| flag)
 }
 
+fn has_exec_disallowed_flags(args: &AuthLoginArgs) -> bool {
+    let explicit_client_id = args
+        .client_id
+        .as_deref()
+        .is_some_and(|cid| std::env::var("TEA_MCP_CLIENT_ID").ok().as_deref() != Some(cid));
+    [
+        args.token_stdin,
+        args.client_secret_stdin,
+        args.client_key.is_some(),
+        args.redirect_url_stdin,
+        explicit_client_id,
+        args.token_endpoint.is_some(),
+        args.client_metadata_url.is_some(),
+        args.callback_port.is_some(),
+    ]
+    .into_iter()
+    .any(|flag| flag)
+}
+
 fn validate_auth_login_flags(args: &AuthLoginArgs) -> Result<(), AppError> {
+    if args.provider.is_some() && args.grant != AuthGrant::Exec {
+        return Err(AppError::usage(
+            "`--provider` requires `--grant exec`.",
+            Some("Pass `--grant exec --provider <name>` when authenticating with an external credential provider.".into()),
+        ));
+    }
     if args.token_stdin && args.grant != AuthGrant::Bearer {
         return Err(AppError::usage(
             "`--token-stdin` requires `--grant bearer`.",
@@ -34,6 +59,26 @@ fn validate_auth_login_flags(args: &AuthLoginArgs) -> Result<(), AppError> {
                     .into(),
             ),
         ));
+    }
+    if args.grant == AuthGrant::Exec {
+        if args
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(AppError::usage(
+                "`--grant exec` requires `--provider <name>`.",
+                Some("Register a provider with `tea-mcp auth provider add <name> --command <bin>` first.".into()),
+            ));
+        }
+        if has_exec_disallowed_flags(args) {
+            return Err(AppError::usage(
+                "`--grant exec` cannot be combined with OAuth/bearer-only flags (`--token-stdin`, `--client-id`, `--client-secret-stdin`, `--client-key`, `--token-endpoint`, `--callback-port`, `--redirect-url-stdin`, `--client-metadata-url`).",
+                Some("Use `tea-mcp auth login <url> --grant exec --provider <name> [--scope <scopes>] [--progress-jsonl] [--no-open]`.".into()),
+            ));
+        }
+        return Ok(());
     }
     if args.grant == AuthGrant::Bearer {
         if has_oauth_only_flags(args) {

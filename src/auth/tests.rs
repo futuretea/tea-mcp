@@ -22,6 +22,7 @@ async fn auth_login_rejects_authorization_code_when_prompt_gate_disallows_intera
         server: "https://mcp.example.com".into(),
         profile: "default".into(),
         grant: AuthGrant::AuthorizationCode,
+        provider: None,
         token_stdin: false,
         scope: None,
         client_id: None,
@@ -102,6 +103,7 @@ async fn client_credentials_login_persists_encrypted_token_and_metadata() {
         server: base_url.clone(),
         profile: "ci".into(),
         grant: AuthGrant::ClientCredentials,
+        provider: None,
         token_stdin: false,
         scope: Some("tools:read".into()),
         client_id: Some("ci-bot".into()),
@@ -168,6 +170,10 @@ async fn client_credentials_login_persists_encrypted_token_and_metadata() {
 fn validate_authorization_url_rejects_disallowed_schemes_and_non_loopback_http() {
     assert!(validate_authorization_url("https://auth.example.com/authorize", false).is_ok());
     assert!(validate_authorization_url("http://127.0.0.1:8080/authorize", true).is_ok());
+    assert!(validate_authorization_url("https://localhost./authorize", false).is_err());
+    assert!(validate_authorization_url("https://app.localhost/authorize", false).is_err());
+    assert!(validate_authorization_url("https://[::ffff:127.0.0.1]/authorize", false).is_err());
+    assert!(validate_authorization_url("https://[::ffff:127.0.0.1]/authorize", true).is_ok());
     for bad in [
         "file:///etc/passwd",
         "smb://evil.local/share/run",
@@ -425,6 +431,7 @@ async fn authorization_code_pkce_dcr_callback_persists_encrypted_token_and_loads
         server: base_url.clone(),
         profile: "browser".into(),
         grant: AuthGrant::AuthorizationCode,
+        provider: None,
         token_stdin: false,
         scope: Some("tools:read".into()),
         client_id: None,
@@ -559,6 +566,7 @@ async fn authorization_code_callback_rejects_mismatched_state_and_access_denied(
             server: base_url.clone(),
             profile: case_name.into(),
             grant: AuthGrant::AuthorizationCode,
+            provider: None,
             token_stdin: false,
             scope: None,
             client_id: Some("pre-reg-client".into()),
@@ -745,6 +753,7 @@ async fn client_credentials_private_key_jwt_signs_assertion_and_persists_token()
             server: base_url.clone(),
             profile: "jwt-ci".into(),
             grant: AuthGrant::ClientCredentials,
+            provider: None,
             token_stdin: false,
             scope: Some("tools:read".into()),
             client_id: Some("jwt-bot".into()),
@@ -809,6 +818,7 @@ async fn bind_oauth_callback_listener_enforces_loopback_and_brackets_ipv6() {
         server: "https://mcp.example.com".into(),
         profile: "default".into(),
         grant: AuthGrant::AuthorizationCode,
+        provider: None,
         token_stdin: false,
         scope: None,
         client_id: None,

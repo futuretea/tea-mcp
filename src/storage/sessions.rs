@@ -44,6 +44,8 @@ pub struct SessionRecord {
     pub name: String,
     pub target: SessionTargetSpec,
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_provider: Option<String>,
     pub header_names: Vec<String>,
     pub env_names: Vec<String>,
     pub has_session_secrets: bool,
@@ -69,7 +71,7 @@ pub struct SessionsRegistry {
     pub sessions: BTreeMap<String, SessionRecord>,
 }
 
-/// Strictly non-sensitive OAuth profile metadata persisted in profiles.json.
+/// Strictly non-sensitive auth profile metadata persisted in profiles.json.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthProfileMeta {
     pub key: String,
@@ -77,6 +79,10 @@ pub struct AuthProfileMeta {
     pub server_url: String,
     pub issuer: Option<String>,
     pub grant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub scopes: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
     pub store_backend: String,
@@ -224,6 +230,7 @@ mod tests {
                 url: format!("https://{name}.example.com"),
             },
             profile: None,
+            credential_provider: None,
             header_names: vec![],
             env_names: vec![],
             has_session_secrets: false,

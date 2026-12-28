@@ -4,9 +4,11 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use serde_json::Value;
 use tokio::sync::{RwLock, broadcast, mpsc};
 
-use crate::mcp::{McpNotification, McpUpstream};
+use crate::auth::{ExecCredentialRuntime, ResolvedRuntimeAuth};
+use crate::error::{RedactedSecret, register_secret_in_sink};
+use crate::mcp::{McpNotification, McpTransportTarget, McpUpstream};
 use crate::storage::atomic_write_bytes;
-use crate::storage::sessions::{ResourceSubscriptionRecord, SessionStore};
+use crate::storage::sessions::{ResourceSubscriptionRecord, SessionStore, SessionTargetSpec};
 
 use super::protocol::{BridgeBootstrapFrame, append_redacted_log, extract_resource_bytes};
 
@@ -24,6 +26,52 @@ pub(crate) struct BridgeState {
 
 pub(crate) fn snapshot_secrets(secrets: &StdRwLock<Vec<String>>) -> Vec<String> {
     secrets.read().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub(crate) fn prepare_transport_target(
+    frame: &BridgeBootstrapFrame,
+    runtime_auth: Option<ResolvedRuntimeAuth>,
+    shared_secrets: &Arc<StdRwLock<Vec<String>>>,
+) -> (
+    McpTransportTarget,
+    Option<rmcp::transport::auth::AuthorizationManager>,
+    Option<Arc<ExecCredentialRuntime>>,
+) {
+    let (auth_manager, bearer_token, exec_auth) = match runtime_auth {
+        Some(ResolvedRuntimeAuth::OAuth(mgr)) => (Some(*mgr), None, None),
+        Some(ResolvedRuntimeAuth::Bearer(tok)) => {
+            register_secret_in_sink(shared_secrets, tok.expose());
+            (None, Some(tok), None)
+        }
+        Some(ResolvedRuntimeAuth::Exec(exec_rt)) => (None, None, Some(exec_rt)),
+        None => (None, None, None),
+    };
+    let target = match &frame.target {
+        SessionTargetSpec::Http { url } => {
+            let mut headers = frame.headers.clone();
+            if let Some(tok) = bearer_token
+                && !headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"))
+            {
+                headers.insert(
+                    "Authorization".to_string(),
+                    RedactedSecret::new(format!("Bearer {}", tok.expose())),
+                );
+            }
+            McpTransportTarget::Http {
+                url: url.clone(),
+                headers,
+            }
+        }
+        SessionTargetSpec::Stdio { command, args, cwd } => McpTransportTarget::Stdio {
+            command: command.clone(),
+            args: args.clone(),
+            cwd: cwd.clone(),
+            env: frame.env.clone(),
+        },
+    };
+    (target, auth_manager, exec_auth)
 }
 
 pub(crate) async fn sync_resource_to_file(

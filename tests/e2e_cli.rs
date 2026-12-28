@@ -576,6 +576,7 @@ async fn s7_proxy_non_loopback_reject_loopback_auth_isolation_and_close_cleanup(
             timeout: Duration::from_secs(5),
             insecure: false,
             auth_manager: None,
+            exec_auth: None,
             profile_hint: None,
             shared_secrets: None,
         },

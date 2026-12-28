@@ -13,14 +13,107 @@ use crate::cli::args::{format_host_port, strip_host_brackets};
 use crate::error::AppError;
 
 pub fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if trimmed.eq_ignore_ascii_case("localhost") {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+    {
         return true;
     }
     trimmed
         .parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        })
         .unwrap_or(false)
+}
+
+fn is_disallowed_auth_hostname(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "metadata" | "metadata.google.internal" | "metadata.azure.internal" | "instance-data"
+    )
+}
+
+fn is_disallowed_auth_ip(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_link_local() || a == 0 || (a == 169 && b == 254)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            v6.is_unspecified()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    let [a, b, _, _] = v4.octets();
+                    v4.is_link_local() || a == 0 || (a == 169 && b == 254)
+                })
+        }
+    }
+}
+
+pub fn validate_authorization_url(raw: &str, allow_loopback_http: bool) -> Result<Url, AppError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::auth(
+            "Authorization URL contains disallowed control characters.",
+            None,
+        ));
+    }
+    let parsed = Url::parse(raw.trim()).map_err(|e| {
+        AppError::auth(
+            format!("Authorization server returned malformed authorization URL: {e}"),
+            None,
+        )
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::auth(
+            "Refusing authorization URL with embedded credentials.",
+            None,
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(AppError::auth(
+            "Authorization URL is missing a hostname.",
+            None,
+        ));
+    };
+    if is_disallowed_auth_hostname(host) || is_disallowed_auth_ip(host) {
+        return Err(AppError::auth(
+            format!("Refusing authorization URL targeting disallowed host `{host}`."),
+            None,
+        ));
+    }
+    let loopback = is_loopback_host(host);
+    if loopback && !allow_loopback_http {
+        return Err(AppError::auth(
+            format!("Refusing loopback authorization URL `{host}` for a remote target."),
+            None,
+        ));
+    }
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if allow_loopback_http && loopback => Ok(parsed),
+        other => Err(AppError::auth(
+            format!("Refusing to open OAuth authorization URL with disallowed scheme `{other}`."),
+            Some(
+                "Authorization endpoints must use `https://` (or loopback `http://` in local dev)."
+                    .into(),
+            ),
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize)]

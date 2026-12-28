@@ -80,3 +80,9 @@ pattern:
       message: "plaintext credential fallback store is forbidden (hard red line H1)"
       why: "Hard red line H1 forbids plaintext credential fallback stores."
       hint: "Use OS Keychain or explicit Argon2id + ChaCha20-Poly1305 encrypted-file store."
+    - id: safety/no-vendor-auth-in-core
+      paths: ["src/**"]
+      regex: 'tea-mcp-cred-obot|/api/token-request|/api/auth-providers|canAccessAPI|mcpServerIds'
+      message: "vendor-specific auth logic is forbidden in tea-mcp core (use external exec credential provider plugins)"
+      why: "External credential providers must stay decoupled from tea-mcp core over tea-mcp.credential/v1."
+      hint: "Implement vendor-specific flows in a standalone plugin binary (e.g. plugins/tea-mcp-cred-obot) speaking tea-mcp.credential/v1."

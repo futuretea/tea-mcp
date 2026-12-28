@@ -1,4 +1,5 @@
 mod connect;
+mod exec_client;
 pub mod schema;
 
 pub use connect::{
@@ -62,6 +63,7 @@ pub struct McpConnectOptions {
     pub timeout: Duration,
     pub insecure: bool,
     pub auth_manager: Option<AuthorizationManager>,
+    pub exec_auth: Option<Arc<crate::auth::ExecCredentialRuntime>>,
     pub profile_hint: Option<String>,
     pub shared_secrets: Option<Arc<std::sync::RwLock<Vec<String>>>>,
 }

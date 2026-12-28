@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use crate::auth::{AuthLoginSecrets, canonical_profile_key, run_auth_login};
+use crate::auth::{
+    AuthLoginSecrets, GRANT_EXEC, canonical_profile_key, run_auth_login, run_exec_logout,
+};
 use crate::cli::{AuthAction, AuthGrant, AuthLoginArgs};
 use crate::error::{AppError, RedactedSecret};
 use crate::output::format_timestamp;
@@ -15,6 +17,8 @@ const AUTH_FIELDS: &[&str] = &[
     "serverUrl",
     "issuer",
     "grant",
+    "provider",
+    "account",
     "scopes",
     "expiresAt",
     "storeBackend",
@@ -25,7 +29,8 @@ pub async fn run(ctx: &CommandContext, action: AuthAction) -> Result<(), AppErro
         AuthAction::Login(args) => run_login(ctx, *args).await,
         AuthAction::List => run_list(ctx),
         AuthAction::Status { server, profile } => run_status(ctx, server, profile),
-        AuthAction::Logout { server, profile } => run_logout(ctx, server, profile),
+        AuthAction::Provider { action } => super::auth_provider::run(ctx, action),
+        AuthAction::Logout { server, profile } => run_logout(ctx, server, profile).await,
     }
 }
 
@@ -161,12 +166,38 @@ fn run_status(
     Ok(())
 }
 
-fn run_logout(ctx: &CommandContext, server: String, profile: String) -> Result<(), AppError> {
+async fn run_logout(ctx: &CommandContext, server: String, profile: String) -> Result<(), AppError> {
     let key = canonical_profile_key(&server, &profile)?;
-    let backend = build_credential_backend(ctx.paths.clone(), &ctx.store_choice);
-    backend.delete_secret(&auth_slot(&key))?;
     let store = SessionStore::new(ctx.paths.clone());
+    let existing = store.load_profiles()?.profiles.get(&key).cloned();
+
+    let skip_vault_delete = existing
+        .as_ref()
+        .is_some_and(|m| m.grant == GRANT_EXEC && m.store_backend.starts_with("exec:"));
+    if !skip_vault_delete {
+        let backend = build_credential_backend(ctx.paths.clone(), &ctx.store_choice);
+        backend.delete_secret(&auth_slot(&key))?;
+    }
     let removed = store.update_profiles(|reg| Ok(reg.profiles.remove(&key).is_some()))?;
+
+    if let Some(meta) = &existing
+        && meta.grant == GRANT_EXEC
+        && let Some(provider_name) = &meta.provider
+        && let Err(err) = run_exec_logout(
+            &ctx.paths,
+            provider_name,
+            &meta.server_url,
+            &meta.profile,
+            ctx.insecure,
+        )
+        .await
+    {
+        eprintln!(
+            "WARNING: External credential provider `{provider_name}` logout reported an error: {}",
+            err.message
+        );
+    }
+
     if ctx.output.json {
         ctx.emit_json(
             json!({ "profile": profile, "serverUrl": server, "removed": removed }),
@@ -186,6 +217,8 @@ pub fn profile_to_json(m: &AuthProfileMeta, is_tty: bool) -> Value {
         "serverUrl": m.server_url,
         "issuer": m.issuer,
         "grant": m.grant,
+        "provider": m.provider,
+        "account": m.account,
         "scopes": m.scopes,
         "expiresAt": m.expires_at.map(|t| format_timestamp(t, is_tty)),
         "storeBackend": m.store_backend,

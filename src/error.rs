@@ -215,6 +215,103 @@ pub fn redact_text(input: &str, secrets: &[&str]) -> String {
     text
 }
 
+/// Minimum character count for raw literal substring redaction so short flags
+/// (`"1"`, `"0"`, `"true"`, `"false"`, `"info"`, `"debug"`, `"8080"`) never corrupt
+/// arbitrary paths, numbers, or tool outputs with `[REDACTED]`.
+const MIN_SECRET_LITERAL_LEN: usize = 6;
+
+fn is_non_secret_header_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-charset"
+            | "accept-encoding"
+            | "accept-language"
+            | "cache-control"
+            | "content-language"
+            | "content-type"
+            | "origin"
+            | "pragma"
+            | "user-agent"
+    )
+}
+
+fn is_non_secret_env_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "PATH"
+            | "HOME"
+            | "USERPROFILE"
+            | "USER"
+            | "USERNAME"
+            | "LOGNAME"
+            | "SHELL"
+            | "PWD"
+            | "OLDPWD"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "TERM"
+            | "COLORTERM"
+            | "NO_COLOR"
+            | "FORCE_COLOR"
+            | "LANG"
+            | "LANGUAGE"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "TZ"
+            | "NODE_ENV"
+            | "RUST_LOG"
+            | "RUST_BACKTRACE"
+            | "LOG_LEVEL"
+            | "DEBUG"
+            | "CI"
+    )
+}
+
+pub fn push_secret_variants(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() < MIN_SECRET_LITERAL_LEN {
+        return;
+    }
+    out.push(trimmed.to_string());
+    for prefix in ["Bearer ", "bearer ", "Basic ", "basic ", "Token ", "token "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let tok = rest.trim();
+            if tok.chars().count() >= MIN_SECRET_LITERAL_LEN {
+                out.push(tok.to_string());
+            }
+        }
+    }
+}
+
+pub fn push_header_secret_variants(out: &mut Vec<String>, name: &str, raw: &str) {
+    if !is_non_secret_header_name(name) {
+        push_secret_variants(out, raw);
+    }
+}
+
+pub fn push_env_secret_variants(out: &mut Vec<String>, name: &str, raw: &str) {
+    if !is_non_secret_env_name(name) {
+        push_secret_variants(out, raw);
+    }
+}
+
+pub fn register_secret_in_sink(sink: &std::sync::RwLock<Vec<String>>, raw: &str) {
+    let mut variants = Vec::new();
+    push_secret_variants(&mut variants, raw);
+    if variants.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = sink.write() {
+        for v in variants {
+            if !guard.contains(&v) {
+                guard.push(v);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

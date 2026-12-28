@@ -31,8 +31,10 @@ Use `tea-mcp` to interact with remote Streamable HTTP or local `stdio` MCP serve
 # Inspect active sessions, auth profiles, and configured registries
 tea-mcp --json
 
-# Optional: dynamically discover servers from an MCP Registry (e.g. Obot) before connecting
-tea-mcp registry add obot https://obot.example.com --json
+# Optional: register an external credential provider (kubectl-style exec plugin) and bind a private registry
+tea-mcp auth provider add obot --command tea-mcp-cred-obot --json
+tea-mcp registry add obot https://obot.example.com --provider obot --json
+tea-mcp auth login https://obot.example.com/v0.1/servers --grant exec --provider obot
 tea-mcp registry search "github" --json
 tea-mcp registry show registry:obot/com.example.obot/vmcp1abc --json
 tea-mcp session connect registry:obot/com.example.obot/vmcp1abc --json
@@ -110,6 +112,13 @@ export TEA_MCP_STORE_PASSPHRASE="<passphrase>"
 printf '%s' "$CLIENT_SECRET" | tea-mcp auth login https://mcp.example.com \
   --profile bot --grant client-credentials --client-id bot --client-secret-stdin
 tea-mcp auth status https://mcp.example.com --profile bot --json
+
+# External Credential Provider plugins (`tea-mcp.credential/v1`, e.g. device-code login)
+tea-mcp auth provider add obot --command tea-mcp-cred-obot --json
+tea-mcp auth provider list --json
+tea-mcp auth provider show obot --json
+tea-mcp auth login https://obot.example.com/v0.1/servers --grant exec --provider obot
+tea-mcp auth provider remove obot --json
 
 # Static bearer / API key login (origin-root key reuses safely across same-origin registry & vMCP paths)
 printf '%s' "$OBOT_API_KEY" | tea-mcp auth login https://obot.example.com \

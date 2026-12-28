@@ -61,6 +61,11 @@ pub(super) fn collect_all_configured_sources(
                 profile,
                 explicit_profile,
                 no_profile,
+                credential_provider: if no_profile {
+                    None
+                } else {
+                    rec.credential_provider.clone()
+                },
                 insecure: ctx.insecure || rec.insecure,
                 timeout: ctx.timeout,
             },

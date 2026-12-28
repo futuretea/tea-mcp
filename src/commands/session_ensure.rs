@@ -7,12 +7,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::auth::{ResolvedProfileTarget, is_local_credential_store_error, resolve_profile_target};
+use crate::auth::{
+    ResolvedProfileTarget, load_registered_provider, map_http_needs_auth, resolve_profile_target,
+};
 use crate::bridge::client::{send_session_request, spawn_bridge_with_status};
 use crate::bridge::protocol::{BridgeBootstrapFrame, IpcMethod};
 use crate::cli::SessionEnsureArgs;
 use crate::config::normalize_server_url;
-use crate::error::{AppError, ExitStatus, RedactedSecret};
+use crate::error::{AppError, RedactedSecret};
 use crate::storage::credentials::{
     CredentialBackend, SessionSecretBundle, build_credential_backend, session_slot,
 };
@@ -26,6 +28,7 @@ const ENSURE_FIELDS: &[&str] = &[
     "protocolVersion",
     "profile",
     "authGrant",
+    "authProvider",
     "authServerUrl",
     "authOriginFallback",
     "metadata",
@@ -37,14 +40,19 @@ fn build_ensure_payload(
     protocol_version: Option<&str>,
     profile: Option<&str>,
     resolved_target: Option<&ResolvedProfileTarget>,
+    requested_provider: Option<&str>,
     metadata: Value,
 ) -> Value {
+    let auth_provider = resolved_target
+        .and_then(|t| t.provider.as_deref())
+        .or(requested_provider);
     json!({
         "name": name,
         "status": status,
         "protocolVersion": protocol_version,
         "profile": profile,
-        "authGrant": resolved_target.map(|t| t.grant.as_str()),
+        "authGrant": resolved_target.map(|t| t.grant.as_str()).or_else(|| requested_provider.map(|_| "exec")),
+        "authProvider": auth_provider,
         "authServerUrl": resolved_target.map(|t| t.server_url.as_str()),
         "authOriginFallback": resolved_target.is_some_and(|t| t.from_origin_fallback),
         "metadata": metadata,
@@ -67,6 +75,8 @@ struct SessionEnsureRequest {
     #[serde(default)]
     profile: Option<String>,
     #[serde(default)]
+    credential_provider: Option<String>,
+    #[serde(default)]
     timeout_secs: Option<u64>,
     #[serde(default)]
     insecure: Option<bool>,
@@ -79,6 +89,7 @@ fn compute_config_fingerprint(
     headers: &BTreeMap<String, RedactedSecret>,
     env: &BTreeMap<String, RedactedSecret>,
     resolved_profile: Option<&ResolvedProfileTarget>,
+    credential_provider: Option<&str>,
     insecure: bool,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -90,6 +101,10 @@ fn compute_config_fingerprint(
         hasher.update(p.key.as_bytes());
         hasher.update(b"|");
         hasher.update(p.grant.as_bytes());
+        if let Some(provider) = &p.provider {
+            hasher.update(b"|");
+            hasher.update(provider.as_bytes());
+        }
         hasher.update(b"|");
         hasher.update(
             p.updated_at
@@ -97,6 +112,10 @@ fn compute_config_fingerprint(
                 .unwrap_or(0)
                 .to_le_bytes(),
         );
+    }
+    hasher.update(b"\nprovider:");
+    if let Some(provider) = credential_provider {
+        hasher.update(provider.as_bytes());
     }
     hasher.update(b"\ninsecure:");
     hasher.update(if insecure { b"1" } else { b"0" });
@@ -174,59 +193,17 @@ fn map_needs_auth_if_applicable(
     err: AppError,
     target: &SessionTargetSpec,
     profile_name: &str,
+    provider_name: Option<&str>,
     auto_oauth: bool,
     has_auth_header: bool,
 ) -> AppError {
-    if !auto_oauth || has_auth_header || err.exit != ExitStatus::Auth {
+    if !auto_oauth || has_auth_header {
         return err;
     }
     let SessionTargetSpec::Http { url } = target else {
         return err;
     };
-    let lower = err.message.to_ascii_lowercase();
-    if is_local_credential_store_error(&lower) {
-        return err;
-    }
-    let is_auth_challenge = [
-        "401",
-        "unauthorized",
-        "www-authenticate",
-        "authrequired",
-        "auth required",
-        "mcp authentication failed",
-        "no stored",
-        "requires oauth",
-        "authentication required",
-        "invalid_token",
-        "invalid_grant",
-        "token expired",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    if is_auth_challenge {
-        let bearer_target = url::Url::parse(url)
-            .ok()
-            .map(|u| u.origin().ascii_serialization())
-            .unwrap_or_else(|| url.to_string());
-        let profile_flag = if profile_name == "default" {
-            String::new()
-        } else {
-            format!(" --profile {profile_name}")
-        };
-        AppError {
-            exit: ExitStatus::Auth,
-            category: "needs_auth".into(),
-            message: format!(
-                "MCP server `{url}` requires authentication for profile `{profile_name}`."
-            ),
-            retryable: false,
-            hint: Some(format!(
-                "Run `tea-mcp auth login {url}{profile_flag}` (OAuth 2.1) or `printf '%s' \"$TOKEN\" | tea-mcp auth login {bearer_target}{profile_flag} --token-stdin --grant bearer` (API key)."
-            )),
-        }
-    } else {
-        err
-    }
+    map_http_needs_auth(err, url, profile_name, provider_name)
 }
 
 async fn try_reuse_live_session(
@@ -235,6 +212,7 @@ async fn try_reuse_live_session(
     name: &str,
     fingerprint: &str,
     resolved_target: Option<&ResolvedProfileTarget>,
+    requested_provider: Option<&str>,
     timeout: Duration,
 ) -> Option<Value> {
     let reg = store.load_sessions().ok()?;
@@ -263,6 +241,7 @@ async fn try_reuse_live_session(
         rec.protocol_version.as_deref(),
         rec.profile.as_deref(),
         resolved_target,
+        requested_provider,
         meta.data,
     ))
 }
@@ -272,9 +251,7 @@ struct EnsureBridgePlan {
     target: SessionTargetSpec,
     headers: BTreeMap<String, RedactedSecret>,
     env: BTreeMap<String, RedactedSecret>,
-    resolved_profile: Option<String>,
-    profile_server_url: Option<String>,
-    resolved_target: Option<ResolvedProfileTarget>,
+    auth: ResolvedEnsureAuth,
     requested_profile_name: String,
     auto_oauth: bool,
     has_auth_header: bool,
@@ -299,9 +276,11 @@ fn prepare_ensure_secrets(
 ) -> Result<SecretWriteGuard, AppError> {
     let slot = session_slot(name);
     let prior_secret = if prior_had_secrets {
-        let backend = cred_backend
-            .get_or_insert_with(|| build_credential_backend(ctx.paths.clone(), &ctx.store_choice));
-        backend.get_secret(&slot).ok().flatten()
+        cred_backend
+            .get_or_insert_with(|| build_credential_backend(ctx.paths.clone(), &ctx.store_choice))
+            .get_secret(&slot)
+            .ok()
+            .flatten()
     } else {
         None
     };
@@ -346,6 +325,30 @@ fn rollback_ensure_secrets(
     }
 }
 
+fn build_ensure_bootstrap_frame(
+    ctx: &CommandContext,
+    plan: &EnsureBridgePlan,
+) -> BridgeBootstrapFrame {
+    BridgeBootstrapFrame {
+        session_name: plan.name.clone(),
+        instance_id: uuid::Uuid::new_v4().to_string(),
+        state_dir: ctx.paths.home.clone(),
+        target: plan.target.clone(),
+        headers: plan.headers.clone().into_iter().collect::<HashMap<_, _>>(),
+        env: plan.env.clone().into_iter().collect::<HashMap<_, _>>(),
+        profile: plan.auth.resolved_profile.clone(),
+        profile_server_url: plan.auth.profile_server_url.clone(),
+        credential_provider: plan.auth.credential_provider.clone(),
+        insecure: plan.insecure,
+        timeout_secs: plan.timeout.as_secs().max(5),
+        proxy_bind: None,
+        proxy_bearer_token: None,
+        subscriptions: vec![],
+        credential_store_choice: Some(ctx.store_choice.clone()),
+        config_fingerprint: Some(plan.fingerprint.clone()),
+    }
+}
+
 async fn spawn_ensured_bridge(
     ctx: &CommandContext,
     plan: EnsureBridgePlan,
@@ -359,25 +362,13 @@ async fn spawn_ensured_bridge(
         plan.prior_had_secrets,
         &mut cred_backend,
     )?;
-
-    let frame = BridgeBootstrapFrame {
-        session_name: plan.name.clone(),
-        instance_id: uuid::Uuid::new_v4().to_string(),
-        state_dir: ctx.paths.home.clone(),
-        target: plan.target.clone(),
-        headers: plan.headers.into_iter().collect::<HashMap<_, _>>(),
-        env: plan.env.into_iter().collect::<HashMap<_, _>>(),
-        profile: plan.resolved_profile,
-        profile_server_url: plan.profile_server_url,
-        insecure: plan.insecure,
-        timeout_secs: plan.timeout.as_secs().max(5),
-        proxy_bind: None,
-        proxy_bearer_token: None,
-        subscriptions: vec![],
-        credential_store_choice: Some(ctx.store_choice.clone()),
-        config_fingerprint: Some(plan.fingerprint),
-    };
-
+    let frame = build_ensure_bootstrap_frame(ctx, &plan);
+    let effective_provider = plan
+        .auth
+        .resolved_target
+        .as_ref()
+        .and_then(|t| t.provider.as_deref())
+        .or(plan.auth.credential_provider.as_deref());
     let (rec, _, _) = match spawn_bridge_with_status(&ctx.paths, &frame, plan.timeout, None).await {
         Ok(ready) => ready,
         Err(err) => {
@@ -386,6 +377,7 @@ async fn spawn_ensured_bridge(
                 err,
                 &plan.target,
                 &plan.requested_profile_name,
+                effective_provider,
                 plan.auto_oauth,
                 plan.has_auth_header,
             ));
@@ -414,7 +406,8 @@ async fn spawn_ensured_bridge(
         "connected",
         rec.protocol_version.as_deref(),
         rec.profile.as_deref(),
-        plan.resolved_target.as_ref(),
+        plan.auth.resolved_target.as_ref(),
+        plan.auth.credential_provider.as_deref(),
         meta,
     ))
 }
@@ -422,34 +415,71 @@ async fn spawn_ensured_bridge(
 struct ResolvedEnsureAuth {
     resolved_profile: Option<String>,
     profile_server_url: Option<String>,
+    credential_provider: Option<String>,
     resolved_target: Option<ResolvedProfileTarget>,
 }
 
 fn resolve_ensure_auth_target(
+    ctx: &CommandContext,
     store: &SessionStore,
     target: &SessionTargetSpec,
     profile_name: &str,
+    requested_provider: Option<&str>,
     has_auth_header: bool,
     auto_oauth: bool,
 ) -> Result<ResolvedEnsureAuth, AppError> {
     let profiles = store.load_profiles()?;
-    let resolved_target = match target {
+    let trimmed_provider = requested_provider.map(str::trim).filter(|s| !s.is_empty());
+    let validated_provider = match (target, trimmed_provider) {
+        (SessionTargetSpec::Http { .. }, Some(provider_name)) if !has_auth_header && auto_oauth => {
+            load_registered_provider(&ctx.paths, provider_name)?;
+            Some(provider_name.to_string())
+        }
+        _ => None,
+    };
+    let raw_resolved = match target {
         SessionTargetSpec::Http { url } if !has_auth_header && auto_oauth => {
             resolve_profile_target(url, profile_name, &profiles)?
         }
         _ => None,
     };
-    let (resolved_profile, profile_server_url) = match (target, &resolved_target) {
-        (SessionTargetSpec::Http { url }, Some(_)) => {
-            (Some(profile_name.to_string()), Some(url.clone()))
+    let resolved_target = match (&validated_provider, raw_resolved) {
+        (Some(provider_name), Some(t))
+            if t.grant == crate::auth::GRANT_EXEC
+                && t.provider.as_deref() == Some(provider_name.as_str()) =>
+        {
+            Some(t)
         }
-        _ => (None, None),
+        (Some(_), _) => None,
+        (None, other) => other,
     };
+    let (resolved_profile, profile_server_url) =
+        match (target, &resolved_target, &validated_provider) {
+            (SessionTargetSpec::Http { url }, Some(_), _)
+            | (SessionTargetSpec::Http { url }, None, Some(_)) => {
+                (Some(profile_name.to_string()), Some(url.clone()))
+            }
+            _ => (None, None),
+        };
     Ok(ResolvedEnsureAuth {
         resolved_profile,
         profile_server_url,
+        credential_provider: validated_provider,
         resolved_target,
     })
+}
+
+fn emit_ensure_output(ctx: &CommandContext, payload: Value) -> Result<(), AppError> {
+    if ctx.output.json {
+        return ctx.emit_json(payload, ENSURE_FIELDS);
+    }
+    println!(
+        "Session `{}` [{}] (protocol {})",
+        payload["name"].as_str().unwrap_or(""),
+        payload["status"].as_str().unwrap_or(""),
+        payload["protocolVersion"].as_str().unwrap_or("unknown"),
+    );
+    Ok(())
 }
 
 pub(super) async fn run_ensure(
@@ -468,43 +498,42 @@ pub(super) async fn run_ensure(
         .keys()
         .any(|k| k.eq_ignore_ascii_case("authorization"));
     let requested_profile_name = req.profile.unwrap_or_else(|| "default".to_string());
-
     let store = SessionStore::new(ctx.paths.clone());
     let auth = resolve_ensure_auth_target(
+        ctx,
         &store,
         &target,
         &requested_profile_name,
+        req.credential_provider.as_deref(),
         has_auth_header,
         req.auto_oauth,
     )?;
-
     let fingerprint = compute_config_fingerprint(
         &target,
         &req.headers,
         &req.env,
         auth.resolved_target.as_ref(),
+        auth.credential_provider.as_deref(),
         insecure,
     );
-
     if let Some(reused) = try_reuse_live_session(
         ctx,
         &store,
         &req.name,
         &fingerprint,
         auth.resolved_target.as_ref(),
+        auth.credential_provider.as_deref(),
         timeout,
     )
     .await
     {
         return emit_ensure_output(ctx, reused);
     }
-
     let prior_had_secrets = store
         .load_sessions()
         .ok()
         .and_then(|reg| reg.sessions.get(&req.name).map(|r| r.has_session_secrets))
         .unwrap_or(false);
-
     let payload = spawn_ensured_bridge(
         ctx,
         EnsureBridgePlan {
@@ -512,9 +541,7 @@ pub(super) async fn run_ensure(
             target,
             headers: req.headers,
             env: req.env,
-            resolved_profile: auth.resolved_profile,
-            profile_server_url: auth.profile_server_url,
-            resolved_target: auth.resolved_target,
+            auth,
             requested_profile_name,
             auto_oauth: req.auto_oauth,
             has_auth_header,
@@ -526,44 +553,4 @@ pub(super) async fn run_ensure(
     )
     .await?;
     emit_ensure_output(ctx, payload)
-}
-
-fn emit_ensure_output(ctx: &CommandContext, payload: Value) -> Result<(), AppError> {
-    if ctx.output.json {
-        ctx.emit_json(payload, ENSURE_FIELDS)
-    } else {
-        println!(
-            "Session `{}` [{}] (protocol {})",
-            payload["name"].as_str().unwrap_or(""),
-            payload["status"].as_str().unwrap_or(""),
-            payload["protocolVersion"].as_str().unwrap_or("unknown"),
-        );
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn needs_auth_hint_supports_oauth_and_bearer_without_false_redaction() {
-        let target = SessionTargetSpec::Http {
-            url: "https://obot.example.com/mcp-connect/vmcp1abc".into(),
-        };
-        let mapped = map_needs_auth_if_applicable(
-            AppError::auth("401 Unauthorized", None),
-            &target,
-            "default",
-            true,
-            false,
-        );
-        assert_eq!(mapped.category, "needs_auth");
-        let rendered = mapped.render_stderr(true, &[]);
-        assert!(rendered.contains("auth login https://obot.example.com/mcp-connect/vmcp1abc"));
-        assert!(
-            rendered.contains("auth login https://obot.example.com --token-stdin --grant bearer")
-        );
-        assert!(!rendered.contains("[REDACTED]"));
-    }
 }

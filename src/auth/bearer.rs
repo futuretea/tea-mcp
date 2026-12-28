@@ -1,7 +1,5 @@
-use crate::auth::canonical_profile_key;
 use crate::config::normalize_server_url;
-use crate::error::{AppError, RedactedSecret};
-use crate::mcp::register_secret_in_sink;
+use crate::error::{AppError, RedactedSecret, register_secret_in_sink};
 use crate::storage::credentials::{CredentialBackend, auth_slot};
 use crate::storage::sessions::ProfilesRegistry;
 use chrono::{DateTime, Utc};
@@ -11,6 +9,16 @@ use std::sync::{Arc, RwLock};
 use url::Url;
 
 pub const GRANT_BEARER: &str = "bearer";
+
+/// Canonical profile key binding a profile strictly to `(origin + path, profile_name)`.
+pub fn canonical_profile_key(server_url: &str, profile: &str) -> Result<String, AppError> {
+    let normalized = normalize_server_url(server_url)?;
+    let url =
+        Url::parse(&normalized).map_err(|e| AppError::usage(format!("Invalid URL: {e}"), None))?;
+    let origin = url.origin().ascii_serialization();
+    let path = url.path().trim_end_matches('/');
+    Ok(format!("{origin}{path}#{profile}"))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredBearerCredential {
@@ -24,6 +32,7 @@ pub struct ResolvedProfileTarget {
     pub server_url: String,
     pub profile: String,
     pub grant: String,
+    pub provider: Option<String>,
     pub updated_at: DateTime<Utc>,
     pub from_origin_fallback: bool,
 }
@@ -56,6 +65,7 @@ pub fn resolve_profile_target(
             server_url: meta.server_url.clone(),
             profile: meta.profile.clone(),
             grant: meta.grant.clone(),
+            provider: meta.provider.clone(),
             updated_at: meta.updated_at,
             from_origin_fallback: false,
         }));
@@ -71,6 +81,7 @@ pub fn resolve_profile_target(
             server_url: meta.server_url.clone(),
             profile: meta.profile.clone(),
             grant: meta.grant.clone(),
+            provider: None,
             updated_at: meta.updated_at,
             from_origin_fallback: true,
         }));
@@ -187,6 +198,8 @@ mod tests {
             server_url: url.to_string(),
             issuer: None,
             grant: grant.to_string(),
+            provider: None,
+            account: None,
             scopes: vec![],
             expires_at: None,
             store_backend: "encrypted-file".into(),

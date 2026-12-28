@@ -8,6 +8,7 @@ Cross-platform Rust CLI client for the Model Context Protocol (MCP), built on th
 - **Dual MCP Protocol Support**: Automatic negotiation between MCP `2026-07-28` (`server/discover`, `Peer::listen`) and legacy `<= 2025-11-25` (`initialize`, `resources/subscribe`, `logging/setLevel`).
 - **Persistent Cross-Platform Bridge**: Background daemon over Unix Domain Sockets / Windows Named Pipes with OS file-lock liveness probing, automatic recovery for idempotent calls, and strict **never-replay** guarantees for non-idempotent `tool call` disconnects/timeouts.
 - **Zero Silent Plaintext Credential Fallback**: Uses OS Keychain (macOS Keychain / Windows Credential Manager / Linux Secret Service) by default and refuses to fall back to plaintext on headless machines. Headless environments opt in explicitly via `--credential-store encrypted-file` (`Argon2id` + `ChaCha20-Poly1305`).
+- **Extensible External Credential Providers (`tea-mcp.credential/v1`) & MCP Registry `v0.1`**: `kubectl`-style exec plugin protocol for private Registries and enterprise SSO / device-code logins, keeping core 100% vendor-neutral with strict path-isolated authorization between Registry discovery and vMCP servers. Ships with a standalone Obot device-code plugin ([`plugins/tea-mcp-cred-obot`](plugins/tea-mcp-cred-obot)).
 - **Credential-Isolated Local Sandbox (`--proxy`)**: Exposes a local Streamable HTTP MCP proxy without leaking upstream OAuth tokens or `-H` headers. Non-loopback binds require a local bearer token.
 
 ## Installation
@@ -111,6 +112,12 @@ printf '%s' "$CLIENT_SECRET" | tea-mcp auth login https://mcp.example.com \
 # Credential-isolated local proxy for sandboxed agents
 printf '%s' "$LOCAL_TOKEN" | tea-mcp session connect https://mcp.example.com \
   --name demo --proxy 8787 --proxy-bearer-token-stdin
+
+# External Credential Provider + Private MCP Registry (e.g. standalone Obot plugin)
+tea-mcp auth provider add obot --command tea-mcp-cred-obot
+tea-mcp registry add obot https://obot.example.com --provider obot
+tea-mcp auth login https://obot.example.com/v0.1/servers --grant exec --provider obot
+tea-mcp registry search --registry obot --json
 ```
 
 ## Exit Codes
@@ -128,9 +135,10 @@ printf '%s' "$LOCAL_TOKEN" | tea-mcp session connect https://mcp.example.com \
 ## Development & Verification
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+tea-guard check --format agent
 ```
 
 ## Security
