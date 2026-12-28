@@ -210,7 +210,9 @@ pub struct SessionConnectArgs {
 }
 
 #[derive(Debug, clap::Args)]
-#[command(after_help = "JSON FIELDS\n  name, status, protocolVersion, profile, metadata")]
+#[command(
+    after_help = "JSON FIELDS\n  name, status, protocolVersion, profile, authGrant, authServerUrl, authOriginFallback, metadata"
+)]
 pub struct SessionEnsureArgs {
     #[arg(long = "from-stdin")]
     pub from_stdin: bool,

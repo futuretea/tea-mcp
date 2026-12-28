@@ -664,10 +664,11 @@ async fn bearer_same_origin_reuse_rotation_and_cross_origin_isolation() {
         "{}",
         String::from_utf8_lossy(&e1.stderr)
     );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&e1.stdout).unwrap()["status"],
-        "connected"
-    );
+    let e1_json: Value = serde_json::from_slice(&e1.stdout).unwrap();
+    assert_eq!(e1_json["status"], "connected");
+    assert_eq!(e1_json["authGrant"], "bearer");
+    assert_eq!(e1_json["authServerUrl"], base_url);
+    assert_eq!(e1_json["authOriginFallback"], true);
 
     let e2 = run_cli(
         home.path(),
@@ -678,10 +679,11 @@ async fn bearer_same_origin_reuse_rotation_and_cross_origin_isolation() {
     )
     .await;
     assert!(e2.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&e2.stdout).unwrap()["status"],
-        "reused"
-    );
+    let e2_json: Value = serde_json::from_slice(&e2.stdout).unwrap();
+    assert_eq!(e2_json["status"], "reused");
+    assert_eq!(e2_json["authGrant"], "bearer");
+    assert_eq!(e2_json["authServerUrl"], base_url);
+    assert_eq!(e2_json["authOriginFallback"], true);
 
     // Rotate server token and local bearer profile -> `session ensure` MUST rebuild instead of reusing stale bridge.
     *expected_token.write().await = Some("ok1-obot-secret-v2".into());

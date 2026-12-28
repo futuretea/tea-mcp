@@ -324,9 +324,17 @@ fn resolve_show_source_and_server(
 async fn run_show(ctx: &CommandContext, args: RegistryShowArgs) -> Result<(), AppError> {
     let (src, server_name) = resolve_show_source_and_server(ctx, &args)?;
     warn_if_insecure(&src);
+    let base_url = src.client_cfg.base_url.clone();
     let client = RegistryClient::new(src.client_cfg, ctx.paths.clone(), ctx.store_choice.clone())?;
     let entry = client.get_server(&server_name).await?;
-    let show = to_server_show(&src.label, src.is_named_alias, &entry);
+    let mut show = to_server_show(&src.label, &base_url, src.is_named_alias, &entry);
+    if let Some(url) = show.connect_url.as_deref()
+        && validate_discovered_remote_url(&base_url, url)
+            .await
+            .is_err()
+    {
+        show.connect_url = None;
+    }
 
     if ctx.output.json {
         let val = serde_json::to_value(&show).map_err(|e| {

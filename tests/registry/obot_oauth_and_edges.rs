@@ -463,10 +463,11 @@ async fn obot_full_two_stage_mediated_oauth_pkce_dcr_and_per_vmcp_isolation() {
         "{}",
         String::from_utf8_lossy(&alpha_ok.stderr)
     );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&alpha_ok.stdout).unwrap()["status"],
-        "connected"
-    );
+    let alpha_ok_json: Value = serde_json::from_slice(&alpha_ok.stdout).unwrap();
+    assert_eq!(alpha_ok_json["status"], "connected");
+    assert_eq!(alpha_ok_json["authGrant"], "authorization-code");
+    assert_eq!(alpha_ok_json["authServerUrl"], alpha_url);
+    assert_eq!(alpha_ok_json["authOriginFallback"], false);
 
     let call = run_cli(
         home.path(),
@@ -1083,7 +1084,7 @@ async fn registry_security_redirects_dot_segments_and_unsupported_remotes_e2e() 
 
     let home = TempDir::new().unwrap();
 
-    // 1. Credential-bearing URL is suppressed (`connectUrl: null`) in search output.
+    // 1. Credential-bearing, IMDS, and legacy SSE-only URLs are suppressed (`connectUrl: null`) in search output.
     let search = run_cli(
         home.path(),
         None,
@@ -1094,13 +1095,22 @@ async fn registry_security_redirects_dot_segments_and_unsupported_remotes_e2e() 
     .await;
     assert!(search.status.success());
     let listed: Value = serde_json::from_slice(&search.stdout).unwrap();
-    let cred_item = listed["servers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["name"] == "local.localhost/credurl")
-        .unwrap();
-    assert!(cred_item["connectUrl"].is_null());
+    for blocked_name in [
+        "local.localhost/credurl",
+        "local.localhost/imds",
+        "local.localhost/sseonly",
+    ] {
+        let item = listed["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == blocked_name)
+            .unwrap();
+        assert!(
+            item["connectUrl"].is_null(),
+            "{blocked_name} must suppress connectUrl in search output"
+        );
+    }
 
     // 2. Connecting to IMDS remote is blocked with exit 4 (`auth`).
     let imds = run_cli(

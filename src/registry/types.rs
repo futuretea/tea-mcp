@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use crate::registry::net::validate_discovered_remote_url_static;
 use crate::storage::registries::derive_registry_session_name;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -212,19 +213,27 @@ pub fn extract_configuration_meta(entry_meta: Option<&Value>) -> (bool, Option<S
     (required, message)
 }
 
-fn primary_remote_preview(detail: &RegistryServerDetail) -> (Option<String>, Option<String>) {
+fn primary_remote_preview(
+    registry_base_url: &str,
+    detail: &RegistryServerDetail,
+) -> (Option<String>, Option<String>) {
     if let Ok((transport, url)) = select_connectable_remote(detail) {
-        return (Some(transport), Some(url));
+        let validated = validate_discovered_remote_url_static(registry_base_url, &url)
+            .ok()
+            .map(|_| url);
+        return (Some(transport), validated);
     }
     if let Some(first) = detail.remotes.first() {
-        let safe_url = validate_remote_url(&first.url).ok();
-        return (Some(first.transport_type.clone()), safe_url);
+        // Non-connectable transports (e.g. legacy `sse`) keep their transport label for
+        // diagnostics while emitting `connectUrl: null` so hosts never treat them as connectable.
+        return (Some(first.transport_type.clone()), None);
     }
     (None, None)
 }
 
 pub fn to_search_item(
     registry_label: &str,
+    registry_base_url: &str,
     is_named_alias: bool,
     entry: &RegistryServerEntry,
 ) -> RegistrySearchItem {
@@ -236,7 +245,7 @@ pub fn to_search_item(
         .filter(|t| !t.is_empty())
         .unwrap_or(&detail.name)
         .to_string();
-    let (transport, connect_url) = primary_remote_preview(detail);
+    let (transport, connect_url) = primary_remote_preview(registry_base_url, detail);
     let connect_ref = is_named_alias.then(|| format!("registry:{registry_label}/{}", detail.name));
     let (configuration_required, _) = extract_configuration_meta(entry.meta.as_ref());
     let suggested_name = derive_registry_session_name(detail.title.as_deref(), &detail.name);
@@ -257,10 +266,11 @@ pub fn to_search_item(
 
 pub fn to_server_show(
     registry_label: &str,
+    registry_base_url: &str,
     is_named_alias: bool,
     entry: &RegistryServerEntry,
 ) -> RegistryServerShow {
-    let item = to_search_item(registry_label, is_named_alias, entry);
+    let item = to_search_item(registry_label, registry_base_url, is_named_alias, entry);
     let detail = &entry.server;
     let (configuration_required, configuration_message) =
         extract_configuration_meta(entry.meta.as_ref());

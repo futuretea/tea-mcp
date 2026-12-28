@@ -217,14 +217,13 @@ pub fn validate_registry_url_host(url: &Url) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Validate a remote MCP URL returned by a registry before establishing a session connection.
-/// Always blocks link-local/IMDS/reserved addresses, and blocks loopback targets when the
-/// registry source itself is non-loopback (preventing untrusted registries from pivoting to
-/// localhost services such as an unauthenticated local `--proxy`).
-pub async fn validate_discovered_remote_url(
+/// Synchronous host/literal-IP check for a registry-advertised remote URL.
+/// Returns `Ok(None)` when the host is an already-validated IP literal, or
+/// `Ok(Some((host, port, registry_is_loopback)))` when DNS resolution is still needed.
+pub fn validate_discovered_remote_url_static(
     registry_base_url: &str,
     remote_url: &str,
-) -> Result<(), AppError> {
+) -> Result<Option<(String, u16, bool)>, AppError> {
     let reg_url = Url::parse(registry_base_url)
         .map_err(|e| AppError::usage(format!("Invalid registry URL: {e}"), None))?;
     let target_url = Url::parse(remote_url)
@@ -263,18 +262,37 @@ pub async fn validate_discovered_remote_url(
                 None,
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let port = target_url.port_or_known_default().unwrap_or(443);
-    let addrs = tokio::net::lookup_host((clean, port)).await.map_err(|e| {
-        AppError::network(
-            "dns",
-            format!("Failed to resolve registry-advertised remote host `{clean}`: {e}"),
-            false,
-            None,
-        )
-    })?;
+    Ok(Some((clean.to_string(), port, registry_is_loopback)))
+}
+
+/// Validate a remote MCP URL returned by a registry before establishing a session connection.
+/// Always blocks link-local/IMDS/reserved addresses, and blocks loopback targets when the
+/// registry source itself is non-loopback (preventing untrusted registries from pivoting to
+/// localhost services such as an unauthenticated local `--proxy`).
+pub async fn validate_discovered_remote_url(
+    registry_base_url: &str,
+    remote_url: &str,
+) -> Result<(), AppError> {
+    let Some((clean, port, registry_is_loopback)) =
+        validate_discovered_remote_url_static(registry_base_url, remote_url)?
+    else {
+        return Ok(());
+    };
+
+    let addrs = tokio::net::lookup_host((clean.as_str(), port))
+        .await
+        .map_err(|e| {
+            AppError::network(
+                "dns",
+                format!("Failed to resolve registry-advertised remote host `{clean}`: {e}"),
+                false,
+                None,
+            )
+        })?;
     let mut saw_any = false;
     for addr in addrs {
         saw_any = true;

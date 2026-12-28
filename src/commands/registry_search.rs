@@ -91,7 +91,7 @@ async fn search_single_source(
     let items = outcome
         .servers
         .iter()
-        .map(|e| to_search_item(&src.label, src.is_named_alias, e))
+        .map(|e| to_search_item(&src.label, &src.client_cfg.base_url, src.is_named_alias, e))
         .collect();
     Ok((items, outcome.next_cursor))
 }
@@ -111,6 +111,7 @@ fn spawn_multi_search_tasks(
         let all_pages = args.all_pages;
         join_set.spawn(async move {
             let res = async {
+                let base_url = src.client_cfg.base_url.clone();
                 let client = RegistryClient::new(src.client_cfg.clone(), paths, store_choice)?;
                 let outcome = client
                     .list_servers(query.as_deref(), limit, None, all_pages)
@@ -119,7 +120,7 @@ fn spawn_multi_search_tasks(
                     outcome
                         .servers
                         .iter()
-                        .map(|e| to_search_item(&src.label, src.is_named_alias, e))
+                        .map(|e| to_search_item(&src.label, &base_url, src.is_named_alias, e))
                         .collect(),
                 )
             }

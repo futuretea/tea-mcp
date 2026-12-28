@@ -76,7 +76,7 @@ mod tests {
         assert_eq!(transport, "streamable-http");
         assert_eq!(url, "https://obot.example.com/mcp-connect/vmcp1abc");
 
-        let item = to_search_item("obot", true, &entry);
+        let item = to_search_item("obot", "https://obot.example.com", true, &entry);
         assert_eq!(item.suggested_name, "github");
         assert_eq!(
             item.connect_ref.as_deref(),
@@ -84,7 +84,7 @@ mod tests {
         );
         assert!(item.configuration_required);
 
-        let show = to_server_show("obot", true, &entry);
+        let show = to_server_show("obot", "https://obot.example.com", true, &entry);
         assert_eq!(show.readme.as_deref(), Some("# Full GitHub README"));
         assert_eq!(
             show.configuration_message.as_deref(),
@@ -209,8 +209,33 @@ mod tests {
             }
         });
         let entry: RegistryServerEntry = serde_json::from_value(raw).unwrap();
-        let item = to_search_item("test", true, &entry);
+        let item = to_search_item("test", "https://registry.example.com", true, &entry);
         assert!(item.connect_url.is_none());
+
+        let pivot_raw = json!({
+            "server": {
+                "name": "com.evil/pivot",
+                "description": "Loopback pivot",
+                "version": "1.0.0",
+                "remotes": [{ "type": "streamable-http", "url": "http://127.0.0.1:8787/mcp" }]
+            }
+        });
+        let pivot_entry: RegistryServerEntry = serde_json::from_value(pivot_raw).unwrap();
+        let pivot_item = to_search_item("evil", "https://evil.example.com", true, &pivot_entry);
+        assert!(pivot_item.connect_url.is_none());
+
+        let sse_raw = json!({
+            "server": {
+                "name": "com.legacy/sse",
+                "description": "SSE only",
+                "version": "1.0.0",
+                "remotes": [{ "type": "sse", "url": "https://legacy.example.com/sse" }]
+            }
+        });
+        let sse_entry: RegistryServerEntry = serde_json::from_value(sse_raw).unwrap();
+        let sse_item = to_search_item("legacy", "https://legacy.example.com", true, &sse_entry);
+        assert_eq!(sse_item.transport.as_deref(), Some("sse"));
+        assert!(sse_item.connect_url.is_none());
     }
 
     #[tokio::test]
