@@ -371,7 +371,7 @@ pub fn needs_auth_error(
         message: format!("MCP Registry `{servers_url}` requires authentication."),
         retryable: false,
         hint: Some(format!(
-            "Run `tea-mcp auth login {servers_url}{profile_flag}` (OAuth 2.1) or `printf '%s' \"$TOKEN\" | tea-mcp auth login {bearer_target} --grant bearer --token-stdin{profile_flag}` (API key)."
+            "Run `tea-mcp auth login {servers_url}{profile_flag}` (OAuth 2.1) or `printf '%s' \"$TOKEN\" | tea-mcp auth login {bearer_target}{profile_flag} --token-stdin --grant bearer` (API key)."
         )),
     }
 }

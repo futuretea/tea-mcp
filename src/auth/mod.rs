@@ -386,7 +386,7 @@ async fn run_bearer_login(
     let raw_token = bearer_token.ok_or_else(|| {
         AppError::usage(
             "`--grant bearer` requires a token via `--token-stdin` or `TEA_MCP_BEARER_TOKEN`.",
-            Some("Pipe the token via `printf '%s' \"$TOKEN\" | tea-mcp auth login <url> --grant bearer --token-stdin`.".into()),
+            Some("Pipe the token via `printf '%s' \"$TOKEN\" | tea-mcp auth login <url> --token-stdin --grant bearer`.".into()),
         )
     })?;
     let validated = bearer::validate_bearer_token(&raw_token)?;
@@ -488,7 +488,7 @@ pub async fn run_auth_login(
     {
         return Err(AppError::usage(
             "`auth login --grant authorization-code` requires an interactive TTY for browser authorization.",
-            Some("In non-interactive / CI environments, use `--grant client-credentials --client-id <id> --client-secret-stdin` (or `--client-key <pem>`), or `--grant bearer --token-stdin`.".into()),
+            Some("In non-interactive / CI environments, use `--grant client-credentials --client-id <id> --client-secret-stdin` (or `--client-key <pem>`), or `--token-stdin --grant bearer`.".into()),
         ));
     }
 

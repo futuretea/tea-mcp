@@ -30,7 +30,7 @@ fn validate_auth_login_flags(args: &AuthLoginArgs) -> Result<(), AppError> {
         return Err(AppError::usage(
             "`--token-stdin` requires `--grant bearer`.",
             Some(
-                "Pass `printf '%s' \"$TOKEN\" | tea-mcp auth login <url> --grant bearer --token-stdin`."
+                "Pass `printf '%s' \"$TOKEN\" | tea-mcp auth login <url> --token-stdin --grant bearer`."
                     .into(),
             ),
         ));
@@ -40,7 +40,7 @@ fn validate_auth_login_flags(args: &AuthLoginArgs) -> Result<(), AppError> {
             return Err(AppError::usage(
                 "`--grant bearer` cannot be combined with OAuth-specific flags (`--client-id`, `--client-secret-stdin`, `--client-key`, `--scope`, `--token-endpoint`, `--callback-port`, `--progress-jsonl`, `--redirect-url-stdin`, `--no-open`, `--client-metadata-url`).",
                 Some(
-                    "Use `tea-mcp auth login <url> --grant bearer --token-stdin` (or set `TEA_MCP_BEARER_TOKEN`)."
+                    "Use `tea-mcp auth login <url> --token-stdin --grant bearer` (or set `TEA_MCP_BEARER_TOKEN`)."
                         .into(),
                 ),
             ));

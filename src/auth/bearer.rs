@@ -137,7 +137,7 @@ pub async fn load_bearer_credential(
     let parsed: StoredBearerCredential = serde_json::from_str(secret.expose()).map_err(|_| {
         AppError::auth(
             format!("Stored credential for `{profile_key}` is not a valid bearer token payload."),
-            Some("Re-authenticate with `tea-mcp auth login <server-url> --grant bearer --token-stdin`.".into()),
+            Some("Re-authenticate with `tea-mcp auth login <server-url> --token-stdin --grant bearer`.".into()),
         )
     })?;
     if parsed.kind != GRANT_BEARER {

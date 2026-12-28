@@ -187,9 +187,13 @@ mod tests {
     fn subpath_registry_needs_auth_hint_targets_origin_for_bearer_fallback() {
         let err = needs_auth_error("https://corp.example.com/obot", None, None);
         assert_eq!(err.category, "needs_auth");
-        let hint = err.hint.unwrap();
-        assert!(hint.contains("auth login https://corp.example.com/obot/v0.1/servers"));
-        assert!(hint.contains("auth login https://corp.example.com --grant bearer --token-stdin"));
+        let rendered = err.render_stderr(true, &[]);
+        assert!(rendered.contains("auth login https://corp.example.com/obot/v0.1/servers"));
+        assert!(
+            rendered.contains("auth login https://corp.example.com --token-stdin --grant bearer"),
+            "rendered hint must not be corrupted by bearer redaction: {rendered}"
+        );
+        assert!(!rendered.contains("[REDACTED]"));
     }
 
     #[test]
