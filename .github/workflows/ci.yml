@@ -90,6 +90,7 @@ jobs:
             cargo test --locked --lib storage
             cargo test --locked --test e2e_cli s5_headless_missing_keychain_refuses_silent_plaintext_fallback
             cargo test --locked --test e2e_cli s6_encrypted_file_oauth_login_and_concurrent_refresh
+            cargo test --locked --test registry bearer_login_fails_closed_when_keychain_unavailable_and_supports_env_token
           '
 
   npm-packaging:

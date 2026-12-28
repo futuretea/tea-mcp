@@ -1,5 +1,7 @@
 #[allow(dead_code)]
 mod common;
+#[path = "registry/obot_oauth_and_edges.rs"]
+mod obot_oauth_and_edges;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +22,7 @@ use tokio::sync::{RwLock, broadcast};
 
 use common::{CatalogProbe, E2eMcpServer, cleanup_sessions, run_cli};
 
-fn make_mcp_service() -> StreamableHttpService<E2eMcpServer, LocalSessionManager> {
+pub(crate) fn make_mcp_service() -> StreamableHttpService<E2eMcpServer, LocalSessionManager> {
     let server = E2eMcpServer {
         modern: true,
         catalog: Arc::new(CatalogProbe::default()),
