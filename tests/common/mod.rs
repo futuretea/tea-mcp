@@ -518,6 +518,7 @@ pub async fn run_cli(
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_tea-mcp"));
     cmd.args(args)
         .env("TEA_MCP_HOME", home)
+        .env_remove("CI")
         .env_remove("TEA_MCP_SESSION")
         .env_remove("TEA_MCP_JSON")
         .env_remove("TEA_MCP_CREDENTIAL_STORE")

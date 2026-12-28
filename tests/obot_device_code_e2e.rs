@@ -403,6 +403,7 @@ async fn run_device_code_login_and_approve(
             "--json",
         ])
         .env("TEA_MCP_HOME", home)
+        .env_remove("CI")
         .env("TEA_MCP_CREDENTIAL_STORE", "encrypted-file")
         .env("TEA_MCP_STORE_PASSPHRASE", "obot-e2e-passphrase")
         .env("NO_COLOR", "1")
