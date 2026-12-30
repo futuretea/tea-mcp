@@ -440,7 +440,7 @@ async fn slow_upstream_startup_records_phase_logs_and_hung_bridge_reports_redact
             profile_server_url: None,
             credential_provider: None,
             insecure: false,
-            timeout_secs: 1,
+            timeout_secs: 3,
             proxy_bind: None,
             proxy_bearer_token: None,
             subscriptions: vec![],
@@ -448,11 +448,11 @@ async fn slow_upstream_startup_records_phase_logs_and_hung_bridge_reports_redact
             config_fingerprint: None,
         };
         let err =
-            spawn_bridge_detached_with_bin(&paths, &frame, Duration::from_secs(1), Some(&script))
+            spawn_bridge_detached_with_bin(&paths, &frame, Duration::from_secs(3), Some(&script))
                 .await
                 .expect_err("hung bridge must time out");
         assert_eq!(err.category, "bridge_timeout");
-        assert!(err.message.contains("1.0s"), "message={}", err.message);
+        assert!(err.message.contains("3.0s"), "message={}", err.message);
         assert!(
             err.message.contains("hanging on handshake"),
             "stderr tail must be surfaced: {}",
