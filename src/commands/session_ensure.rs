@@ -15,6 +15,7 @@ use crate::bridge::protocol::{BridgeBootstrapFrame, IpcMethod};
 use crate::cli::SessionEnsureArgs;
 use crate::config::normalize_server_url;
 use crate::error::{AppError, RedactedSecret};
+use crate::output::format_timestamp;
 use crate::storage::credentials::{
     CredentialBackend, SessionSecretBundle, build_credential_backend, session_slot,
 };
@@ -31,6 +32,7 @@ const ENSURE_FIELDS: &[&str] = &[
     "authProvider",
     "authServerUrl",
     "authOriginFallback",
+    "authExpiresAt",
     "metadata",
 ];
 
@@ -55,6 +57,7 @@ fn build_ensure_payload(
         "authProvider": auth_provider,
         "authServerUrl": resolved_target.map(|t| t.server_url.as_str()),
         "authOriginFallback": resolved_target.is_some_and(|t| t.from_origin_fallback),
+        "authExpiresAt": resolved_target.and_then(|t| t.expires_at).map(|t| format_timestamp(t, false)),
         "metadata": metadata,
     })
 }
@@ -340,7 +343,7 @@ fn build_ensure_bootstrap_frame(
         profile_server_url: plan.auth.profile_server_url.clone(),
         credential_provider: plan.auth.credential_provider.clone(),
         insecure: plan.insecure,
-        timeout_secs: plan.timeout.as_secs().max(5),
+        timeout_secs: plan.timeout.as_secs().max(1),
         proxy_bind: None,
         proxy_bearer_token: None,
         subscriptions: vec![],
@@ -401,15 +404,45 @@ async fn spawn_ensured_bridge(
     .await?
     .data;
 
+    let latest_auth_target = refresh_ensure_auth_target(&ctx.paths, &plan.auth);
+
     Ok(build_ensure_payload(
         &rec.name,
         "connected",
         rec.protocol_version.as_deref(),
         rec.profile.as_deref(),
-        plan.auth.resolved_target.as_ref(),
+        latest_auth_target.as_ref(),
         plan.auth.credential_provider.as_deref(),
         meta,
     ))
+}
+
+fn refresh_ensure_auth_target(
+    paths: &crate::paths::AppPaths,
+    auth: &ResolvedEnsureAuth,
+) -> Option<ResolvedProfileTarget> {
+    // Re-read profiles.json after bridge startup so cold connects reflect any OAuth refresh
+    // or exec-provider cache write that happened during handshake, while preserving bound
+    // credential_provider isolation (never falling back to an unrelated bearer profile).
+    match (&auth.profile_server_url, &auth.resolved_profile) {
+        (Some(url), Some(profile)) => SessionStore::new(paths.clone())
+            .load_profiles()
+            .ok()
+            .and_then(|profiles| {
+                resolve_profile_target(url, profile, &profiles)
+                    .ok()
+                    .flatten()
+            })
+            .filter(|t| match auth.credential_provider.as_deref() {
+                Some(provider_name) => {
+                    t.grant == crate::auth::GRANT_EXEC
+                        && t.provider.as_deref() == Some(provider_name)
+                }
+                None => true,
+            })
+            .or_else(|| auth.resolved_target.clone()),
+        _ => auth.resolved_target.clone(),
+    }
 }
 
 struct ResolvedEnsureAuth {

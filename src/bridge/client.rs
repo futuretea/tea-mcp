@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{OnceCell, Semaphore};
 
@@ -14,6 +14,7 @@ use crate::paths::AppPaths;
 use crate::storage::credentials::{SessionSecretBundle, build_credential_backend, session_slot};
 use crate::storage::sessions::{SessionRecord, SessionStatus, SessionStore, is_bridge_alive};
 
+use super::diagnostics::{StderrDrain, build_bridge_timeout_error};
 use super::ipc::{IpcCallFailure, open_event_stream, send_raw_ipc};
 use super::protocol::{BridgeBootstrapFrame, IpcMethod, WireRequest};
 
@@ -89,8 +90,9 @@ pub(crate) async fn spawn_bridge_with_status(
         .spawn()
         .map_err(|e| AppError::server(format!("Failed to spawn bridge process: {e}"), None))?;
     let pid = child.id().unwrap_or(0);
+    let stderr_drain = StderrDrain::spawn(child.stderr.take());
     write_bootstrap_frame(&mut child, frame).await?;
-    wait_for_bridge_ready(&mut child, paths, frame, pid, wait_timeout).await
+    wait_for_bridge_ready(&mut child, stderr_drain, paths, frame, pid, wait_timeout).await
 }
 
 async fn write_bootstrap_frame(
@@ -115,15 +117,12 @@ async fn write_bootstrap_frame(
 }
 
 async fn bridge_premature_exit_error(
-    child: &mut tokio::process::Child,
+    stderr_drain: StderrDrain,
     status: std::process::ExitStatus,
     frame: &BridgeBootstrapFrame,
     secrets: &[String],
 ) -> AppError {
-    let mut err_buf = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut err_buf).await;
-    }
+    let err_buf = stderr_drain.finish_and_read(Duration::from_secs(1)).await;
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let safe = redact_text(err_buf.trim(), &secret_refs);
     let exit = match status.code().unwrap_or(2) {
@@ -151,6 +150,7 @@ async fn bridge_premature_exit_error(
 
 async fn wait_for_bridge_ready(
     child: &mut tokio::process::Child,
+    stderr_drain: StderrDrain,
     paths: &AppPaths,
     frame: &BridgeBootstrapFrame,
     pid: u32,
@@ -159,39 +159,56 @@ async fn wait_for_bridge_ready(
     let store = SessionStore::new(paths.clone());
     let deadline = Instant::now() + wait_timeout;
     let secrets = frame.collect_secrets();
+    let mut saw_live_record = false;
+    let mut last_ipc_err: Option<String> = None;
 
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(bridge_premature_exit_error(child, status, frame, &secrets).await);
+            return Err(bridge_premature_exit_error(stderr_drain, status, frame, &secrets).await);
         }
         if let Ok(reg) = store.load_sessions()
             && let Some(rec) = reg.sessions.get(&frame.session_name)
             && rec.instance_id == frame.instance_id
             && rec.status == SessionStatus::Live
-            && let Ok(status) = send_raw_ipc(
+        {
+            saw_live_record = true;
+            match send_raw_ipc(
                 &rec.ipc_endpoint,
                 &WireRequest::new(true, IpcMethod::Status),
                 Duration::from_secs(2),
             )
             .await
-        {
-            return Ok((rec.clone(), pid, status));
+            {
+                Ok(status) => {
+                    stderr_drain.stop().await;
+                    return Ok((rec.clone(), pid, status));
+                }
+                Err(failure) => {
+                    last_ipc_err = Some(failure.into_app_error(&frame.session_name, true).message);
+                }
+            }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    // Re-check exit status after the final sleep so an already-exited child (e.g. exit 4 needs_auth)
+    // is never misclassified as bridge_timeout.
+    if let Ok(Some(status)) = child.try_wait() {
+        return Err(bridge_premature_exit_error(stderr_drain, status, frame, &secrets).await);
+    }
+
     let _ = child.kill().await;
-    Err(AppError::network(
-        "bridge_timeout",
-        format!(
-            "Timed out waiting for Bridge of session `{}` to become ready.",
-            frame.session_name
-        ),
-        false,
-        Some(format!(
-            "Check server connectivity or inspect `tea-mcp session logs {}`.",
-            frame.session_name
-        )),
+    let stderr_tail = stderr_drain.snapshot_and_abort().await;
+    let log_path = paths.session_log_file(&frame.session_name);
+    Err(build_bridge_timeout_error(
+        &frame.session_name,
+        &frame.instance_id,
+        wait_timeout,
+        &log_path,
+        saw_live_record,
+        last_ipc_err.as_deref(),
+        &stderr_tail,
+        &secrets,
     ))
 }
 

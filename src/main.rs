@@ -46,8 +46,12 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     let json_hint = std::env::args_os().any(|a| a == "--json")
-                        || std::env::var("TEA_MCP_JSON")
-                            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                        || std::env::var("TEA_MCP_JSON").is_ok_and(|v| {
+                            matches!(
+                                v.trim().to_ascii_lowercase().as_str(),
+                                "1" | "true" | "t" | "yes" | "y" | "on"
+                            )
+                        });
                     let app_err = AppError::usage(e.to_string().trim().to_string(), None);
                     eprintln!("{}", app_err.render_stderr(json_hint, &[]));
                     return ExitCode::from(app_err.exit.as_u8());

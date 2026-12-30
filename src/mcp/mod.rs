@@ -2,6 +2,7 @@ mod connect;
 mod exec_client;
 pub mod schema;
 
+pub(crate) use connect::connect_rmcp_with_handshake_timeout;
 pub use connect::{
     connect_rmcp, push_env_secret_variants, push_header_secret_variants, push_secret_variants,
     register_secret_in_sink,

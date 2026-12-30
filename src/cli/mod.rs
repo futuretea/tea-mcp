@@ -29,7 +29,12 @@ pub struct Cli {
     #[arg(short = 's', long = "session", global = true, env = "TEA_MCP_SESSION")]
     pub session: Option<String>,
 
-    #[arg(long = "json", global = true, env = "TEA_MCP_JSON")]
+    #[arg(
+        long = "json",
+        global = true,
+        env = "TEA_MCP_JSON",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     pub json: bool,
 
     #[arg(long = "fields", global = true, value_delimiter = ',')]
@@ -55,7 +60,12 @@ pub struct Cli {
     )]
     pub color: CliColorMode,
 
-    #[arg(long = "no-prompt", global = true, env = "TEA_MCP_NO_PROMPT")]
+    #[arg(
+        long = "no-prompt",
+        global = true,
+        env = "TEA_MCP_NO_PROMPT",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     pub no_prompt: bool,
 
     #[arg(
@@ -69,7 +79,13 @@ pub struct Cli {
     #[arg(long = "insecure", global = true)]
     pub insecure: bool,
 
-    #[arg(short = 'v', long = "verbose", global = true, env = "TEA_MCP_VERBOSE")]
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        global = true,
+        env = "TEA_MCP_VERBOSE",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     pub verbose: bool,
 
     #[arg(long = "skill", hide = true)]
@@ -211,7 +227,7 @@ pub struct SessionConnectArgs {
 
 #[derive(Debug, clap::Args)]
 #[command(
-    after_help = "JSON FIELDS\n  name, status, protocolVersion, profile, authGrant, authProvider, authServerUrl, authOriginFallback, metadata"
+    after_help = "JSON FIELDS\n  name, status, protocolVersion, profile, authGrant, authProvider, authServerUrl, authOriginFallback, authExpiresAt, metadata"
 )]
 pub struct SessionEnsureArgs {
     #[arg(long = "from-stdin")]

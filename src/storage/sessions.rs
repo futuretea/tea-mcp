@@ -176,6 +176,30 @@ impl SessionStore {
             f,
         )
     }
+
+    /// Atomically update an existing profile entry without creating `profiles.json` when absent.
+    pub fn update_profile_if_present<F>(&self, key: &str, f: F) -> Result<bool, AppError>
+    where
+        F: FnOnce(&mut AuthProfileMeta),
+    {
+        let data_path = self.paths.profiles_file();
+        if !data_path.exists() {
+            return Ok(false);
+        }
+        let _lock = acquire_exclusive_lock(&self.paths.profiles_lock_file())?;
+        if !data_path.exists() {
+            return Ok(false);
+        }
+        let mut reg: ProfilesRegistry = Self::read_json_or_default(&data_path)?;
+        let Some(meta) = reg.profiles.get_mut(key) else {
+            return Ok(false);
+        };
+        f(meta);
+        let bytes = serde_json::to_vec_pretty(&reg)
+            .map_err(|e| AppError::server(format!("Failed to serialize profiles: {e}"), None))?;
+        atomic_write_bytes(&data_path, &bytes, false)?;
+        Ok(true)
+    }
 }
 
 /// Hold this lock for the entire lifetime of a Bridge daemon; OS releases it automatically on crash.

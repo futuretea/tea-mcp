@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::header::{HeaderName, HeaderValue};
 use regex::Regex;
@@ -43,6 +43,7 @@ where
     T: rmcp::transport::IntoTransport<RoleClient, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
+    let deadline = Instant::now() + timeout;
     let lifecycle = ClientLifecycleMode::Auto {
         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         legacy_version: Some(ProtocolVersion::V_2025_11_25),
@@ -60,12 +61,16 @@ where
     match first {
         Ok(svc) => Ok(svc),
         Err(e) if should_fallback_to_legacy_init(&e) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timeout_err("connect (legacy fallback)", false));
+            }
             let legacy_handler = TeaClientHandler {
                 notify_tx: notify_tx.clone(),
                 preferred_legacy: Some(ProtocolVersion::V_2025_11_25),
             };
             tokio::time::timeout(
-                timeout,
+                remaining,
                 serve_client_with_lifecycle(
                     legacy_handler,
                     make_transport()?,
@@ -73,7 +78,7 @@ where
                 ),
             )
             .await
-            .map_err(|_| timeout_err("connect", false))?
+            .map_err(|_| timeout_err("connect (legacy fallback)", false))?
             .map_err(|err| map_init_err(err, known_secrets, profile_hint))
         }
         Err(e) => Err(map_init_err(e, known_secrets, profile_hint)),
@@ -151,7 +156,8 @@ fn build_http_client_and_config(
 async fn connect_http_target(
     url: String,
     headers: HashMap<String, crate::error::RedactedSecret>,
-    timeout: Duration,
+    rpc_timeout: Duration,
+    handshake_timeout: Duration,
     insecure: bool,
     auth_manager: Option<rmcp::transport::auth::AuthorizationManager>,
     exec_auth: Option<Arc<crate::auth::ExecCredentialRuntime>>,
@@ -160,8 +166,14 @@ async fn connect_http_target(
     notify_tx: &mpsc::Sender<McpNotification>,
     warnings: &mut Vec<String>,
 ) -> Result<RunningService<RoleClient, TeaClientHandler>, AppError> {
-    let (http_client, transport_cfg) =
-        build_http_client_and_config(url, &headers, timeout, insecure, known_secrets, warnings)?;
+    let (http_client, transport_cfg) = build_http_client_and_config(
+        url,
+        &headers,
+        rpc_timeout,
+        insecure,
+        known_secrets,
+        warnings,
+    )?;
 
     if let Some(mgr) = auth_manager {
         let auth_client = AuthClient::new(http_client, mgr);
@@ -173,7 +185,7 @@ async fn connect_http_target(
                 ))
             },
             notify_tx,
-            timeout,
+            handshake_timeout,
             known_secrets,
             profile_hint,
         )
@@ -189,7 +201,7 @@ async fn connect_http_target(
                 ))
             },
             notify_tx,
-            timeout,
+            handshake_timeout,
             known_secrets,
             profile_hint,
         )
@@ -203,7 +215,7 @@ async fn connect_http_target(
             ))
         },
         notify_tx,
-        timeout,
+        handshake_timeout,
         known_secrets,
         profile_hint,
     )
@@ -276,6 +288,15 @@ pub async fn connect_rmcp(
     options: McpConnectOptions,
     notify_tx: mpsc::Sender<McpNotification>,
 ) -> Result<McpConnectOutcome, AppError> {
+    let handshake_timeout = options.timeout;
+    connect_rmcp_with_handshake_timeout(options, handshake_timeout, notify_tx).await
+}
+
+pub(crate) async fn connect_rmcp_with_handshake_timeout(
+    options: McpConnectOptions,
+    handshake_timeout: Duration,
+    notify_tx: mpsc::Sender<McpNotification>,
+) -> Result<McpConnectOutcome, AppError> {
     let mut warnings = Vec::new();
     let known_secrets = options
         .shared_secrets
@@ -287,6 +308,7 @@ pub async fn connect_rmcp(
                 url,
                 headers,
                 options.timeout,
+                handshake_timeout,
                 options.insecure,
                 options.auth_manager,
                 options.exec_auth,
@@ -308,7 +330,7 @@ pub async fn connect_rmcp(
                 args,
                 cwd,
                 env,
-                options.timeout,
+                handshake_timeout,
                 options.profile_hint.as_deref(),
                 &known_secrets,
                 &notify_tx,

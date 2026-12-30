@@ -6,156 +6,42 @@ use chrono::Utc;
 use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::tokio::Listener as IpcListener;
 use interprocess::local_socket::tokio::prelude::*;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
 
-use crate::auth::{
-    ExecCredentialRuntime, ResolvedRuntimeAuth, build_runtime_auth, canonical_profile_key,
-    load_registered_provider, resolve_profile_target,
-};
-use crate::cli::args::CredentialStoreChoice;
 use crate::error::AppError;
-use crate::mcp::{McpConnectOptions, McpNotification, McpUpstream, connect_rmcp};
+use crate::mcp::{McpNotification, McpUpstream};
 use crate::paths::AppPaths;
 use crate::proxy::server::{ProxyConfig, ProxyHandle, start_proxy_server};
-use crate::storage::credentials::{CredentialBackend, build_credential_backend};
 use crate::storage::sessions::{
-    SessionRecord, SessionStatus, SessionStore, SessionTargetSpec, acquire_bridge_liveness_lock,
+    SessionRecord, SessionStatus, SessionStore, acquire_bridge_liveness_lock,
 };
 
 use super::dispatch::handle_ipc_connection;
 use super::protocol::{BridgeBootstrapFrame, append_redacted_log, to_socket_name};
-use super::state::{
-    BridgeState, prepare_transport_target, snapshot_secrets, spawn_notification_loop,
-    sync_resource_to_file,
-};
+use super::startup::{bootstrap_bridge_from_stdin, log_startup_failure};
+use super::state::{BridgeState, snapshot_secrets, spawn_notification_loop, sync_resource_to_file};
 
 pub async fn run_bridge_from_stdin(session_name: &str, state_dir: PathBuf) -> Result<(), AppError> {
-    let mut raw = String::new();
-    let mut reader = BufReader::new(tokio::io::stdin());
-    reader.read_line(&mut raw).await.map_err(|e| {
-        AppError::server(
-            format!("Failed to read bridge bootstrap frame from stdin: {e}"),
-            None,
-        )
-    })?;
-    let frame: BridgeBootstrapFrame = serde_json::from_str(raw.trim())
-        .map_err(|e| AppError::usage(format!("Invalid bridge bootstrap JSON frame: {e}"), None))?;
-    if frame.session_name != session_name {
-        return Err(AppError::usage(
-            format!(
-                "Bridge session mismatch: arg `{session_name}` != frame `{}`",
-                frame.session_name
-            ),
-            None,
-        ));
-    }
-
-    let paths = AppPaths::resolve(Some(state_dir));
-    paths
-        .ensure_dirs()
-        .map_err(|e| AppError::server(format!("Failed to prepare state dir: {e}"), None))?;
-    let shared_secrets = Arc::new(StdRwLock::new(frame.collect_secrets()));
-    let log_path = paths.session_log_file(&frame.session_name);
-
-    let runtime_auth =
-        build_runtime_auth_for_frame(&paths, &frame, Arc::clone(&shared_secrets)).await?;
-    let (target, auth_manager, exec_auth) =
-        prepare_transport_target(&frame, runtime_auth, &shared_secrets);
-    let (notify_tx, notify_rx) = mpsc::channel(256);
-    let outcome = connect_rmcp(
-        McpConnectOptions {
-            target,
-            timeout: Duration::from_secs(frame.timeout_secs.max(1)),
-            insecure: frame.insecure,
-            auth_manager,
-            exec_auth,
-            profile_hint: frame.profile.clone(),
-            shared_secrets: Some(Arc::clone(&shared_secrets)),
-        },
-        notify_tx,
-    )
-    .await?;
-
-    let snap = snapshot_secrets(&shared_secrets);
-    for warning in &outcome.warnings {
-        append_redacted_log(&log_path, "warn", warning, &snap);
-    }
-
-    run_bridge_with_upstream_and_secrets(
-        frame,
-        outcome.client,
-        notify_rx,
-        shared_secrets,
+    let boot = bootstrap_bridge_from_stdin(session_name, state_dir).await?;
+    let instance_id = boot.frame.instance_id.clone();
+    let log_path = boot.log_path;
+    let started_at = boot.started_at;
+    let shared_secrets = Arc::clone(&boot.shared_secrets);
+    if let Err(err) = run_bridge_with_upstream_and_secrets(
+        boot.frame,
+        boot.outcome.client,
+        boot.notify_rx,
+        boot.shared_secrets,
         Duration::from_secs(30),
         None,
     )
     .await
-}
-
-async fn build_runtime_auth_for_frame(
-    paths: &AppPaths,
-    frame: &BridgeBootstrapFrame,
-    shared_secrets: Arc<StdRwLock<Vec<String>>>,
-) -> Result<Option<ResolvedRuntimeAuth>, AppError> {
-    if frame.profile.is_none() && frame.credential_provider.is_none() {
-        return Ok(None);
+    {
+        let snap = snapshot_secrets(&shared_secrets);
+        log_startup_failure(&log_path, &instance_id, "ipc_bind", started_at, &err, &snap);
+        return Err(err);
     }
-    let profile = frame.profile.as_deref().unwrap_or("default");
-    let server_url = match (&frame.profile_server_url, &frame.target) {
-        (Some(u), _) => u.clone(),
-        (None, SessionTargetSpec::Http { url }) => url.clone(),
-        (None, SessionTargetSpec::Stdio { .. }) => return Ok(None),
-    };
-    let choice = frame
-        .credential_store_choice
-        .clone()
-        .unwrap_or(CredentialStoreChoice::Keychain);
-    let backend: Arc<dyn CredentialBackend> =
-        Arc::from(build_credential_backend(paths.clone(), &choice));
-    if let Some(provider_name) = &frame.credential_provider {
-        let profiles = SessionStore::new(paths.clone()).load_profiles()?;
-        let matched = resolve_profile_target(&server_url, profile, &profiles)?;
-        let matches_stored_exec = matched.as_ref().is_some_and(|m| {
-            m.grant == crate::auth::GRANT_EXEC
-                && m.provider.as_deref() == Some(provider_name.as_str())
-        });
-        if !matches_stored_exec {
-            let provider = load_registered_provider(paths, provider_name)?;
-            let profile_key = canonical_profile_key(&server_url, profile)?;
-            let runtime = Arc::new(ExecCredentialRuntime::new(
-                paths.clone(),
-                backend,
-                provider,
-                profile_key,
-                server_url,
-                profile.to_string(),
-                vec![],
-                frame.insecure,
-                false,
-                Some(shared_secrets),
-            ));
-            return Ok(Some(ResolvedRuntimeAuth::Exec(runtime)));
-        }
-    }
-    let auth = build_runtime_auth(
-        &server_url,
-        profile,
-        paths,
-        Arc::clone(&backend),
-        frame.insecure,
-        Some(Arc::clone(&shared_secrets)),
-    )
-    .await?;
-    if let Some(resolved) = auth {
-        return Ok(Some(resolved));
-    }
-    Err(AppError::auth(
-        format!("No stored credentials for profile `{profile}`."),
-        Some(format!(
-            "Run `tea-mcp auth login {server_url} --profile {profile}` first."
-        )),
-    ))
+    Ok(())
 }
 
 pub async fn run_bridge_with_upstream(

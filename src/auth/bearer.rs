@@ -33,6 +33,7 @@ pub struct ResolvedProfileTarget {
     pub profile: String,
     pub grant: String,
     pub provider: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
     pub from_origin_fallback: bool,
 }
@@ -66,6 +67,7 @@ pub fn resolve_profile_target(
             profile: meta.profile.clone(),
             grant: meta.grant.clone(),
             provider: meta.provider.clone(),
+            expires_at: meta.expires_at,
             updated_at: meta.updated_at,
             from_origin_fallback: false,
         }));
@@ -82,6 +84,7 @@ pub fn resolve_profile_target(
             profile: meta.profile.clone(),
             grant: meta.grant.clone(),
             provider: None,
+            expires_at: meta.expires_at,
             updated_at: meta.updated_at,
             from_origin_fallback: true,
         }));
