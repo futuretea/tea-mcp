@@ -1,6 +1,6 @@
 [package]
 name = "tea-mcp-cred-obot"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 rust-version = "1.89"
 description = "Standalone Obot device-code external credential provider plugin (tea-mcp.credential/v1)."

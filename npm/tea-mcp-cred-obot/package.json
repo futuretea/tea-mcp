@@ -1,6 +1,6 @@
 {
   "name": "@futuretea/tea-mcp-cred-obot",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Standalone Obot device-code external credential provider plugin for tea-mcp (tea-mcp.credential/v1).",
   "license": "Apache-2.0",
   "repository": {
@@ -35,10 +35,10 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "@futuretea/tea-mcp-cred-obot-darwin-arm64": "0.6.1",
-    "@futuretea/tea-mcp-cred-obot-darwin-x64": "0.6.1",
-    "@futuretea/tea-mcp-cred-obot-linux-x64-gnu": "0.6.1",
-    "@futuretea/tea-mcp-cred-obot-linux-arm64-gnu": "0.6.1",
-    "@futuretea/tea-mcp-cred-obot-win32-x64-msvc": "0.6.1"
+    "@futuretea/tea-mcp-cred-obot-darwin-arm64": "0.6.2",
+    "@futuretea/tea-mcp-cred-obot-darwin-x64": "0.6.2",
+    "@futuretea/tea-mcp-cred-obot-linux-x64-gnu": "0.6.2",
+    "@futuretea/tea-mcp-cred-obot-linux-arm64-gnu": "0.6.2",
+    "@futuretea/tea-mcp-cred-obot-win32-x64-msvc": "0.6.2"
   }
 }
