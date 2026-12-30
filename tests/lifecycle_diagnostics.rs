@@ -341,7 +341,7 @@ async fn oauth_background_refresh_syncs_auth_list_expires_at_and_reuses_live_bri
 #[tokio::test]
 async fn slow_upstream_startup_records_phase_logs_and_hung_bridge_reports_redacted_timeout_diagnostics()
  {
-    // Part 1: Stall HTTP MCP server exceeds timeoutSecs=2 -> child exits cleanly with startup phase logs.
+    // Part 1: Stall HTTP MCP server exceeds timeoutSecs=5 -> child exits cleanly with startup phase logs.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = Router::new().fallback(any(|| async {
@@ -356,7 +356,7 @@ async fn slow_upstream_startup_records_phase_logs_and_hung_bridge_reports_redact
     let payload = json!({
         "name": "slow-srv",
         "target": { "kind": "http", "url": format!("http://{addr}/mcp") },
-        "timeoutSecs": 2,
+        "timeoutSecs": 5,
         "autoOauth": false
     })
     .to_string();
